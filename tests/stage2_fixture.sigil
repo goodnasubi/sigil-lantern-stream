@@ -54,6 +54,7 @@ fn fixture(database: &mut Database, owner: &Bytes, number: Int, title: String, p
   if video.publication == Publication.Deleted {
     // Stage 1 allows the old processing value to remain after deletion.
     video.processing = Processing.Receiving;
+    video.receive_deadline = 500;
   }
   let _ = insert_video(&mut database, &video)?;
   return Ok(video);

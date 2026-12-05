@@ -72,7 +72,8 @@ TCP 待受へ直接接続する場合は、Rune の応答から取得した Cook
 | API | 挙動 |
 | --- | --- |
 | `POST /auth/login`, `POST /auth/logout`, `GET /auth/session` | Rune の同一オリジン Cookie セッション |
-| `POST /api/videos`, `PATCH /api/videos/{id}` | `application/json` の `title` と任意の `description`。編集は所有者のみ |
+| `POST /api/videos` | `application/json` の必須の `title` と任意の `description` |
+| `PATCH /api/videos/{id}` | 所有者のみ編集可。`title` または `description` を少なくとも一方指定し、省略した項目は保持する |
 | `PUT /api/videos/{id}` | `video/mp4`、`Content-Length`、32 桁 hex の `Upload-Operation` を指定。再送時は同じ ID と操作 ID で先頭から送る |
 | `GET /api/catalog` | 匿名一覧。任意の `q` は正規化題名の完全一致検索 |
 | `GET /api/videos` | 認証済み投稿者の管理一覧 |

@@ -114,7 +114,7 @@ def wait_for_partial(private, payload):
     raise AssertionError("The partial original never reached private storage")
 
 
-def check_catalog(port, alice, bob):
+def check_catalog(port, alice, bob, visitor):
     first, _ = request(port, "GET", "/api/catalog?limit=2")
     assert [row["id"] for row in first["videos"]] == [video_id(3), video_id(2)]
     assert first["next"] == f"100.{video_id(2)}"
@@ -126,8 +126,25 @@ def check_catalog(port, alice, bob):
     tail, _ = request(port, "GET", f"/api/catalog?q=sample&limit=2&before={found['next']}")
     assert [row["id"] for row in tail["videos"]] == [video_id(4)]
     assert tail["next"] is None
-    for query in ("limit=0", "limit=51", "q=" + "x" * 257, "before=bad"):
+    for query in ("limit=0", "limit=51", "limit=10&", "q=" + "x" * 257, "before=bad"):
         request(port, "GET", f"/api/catalog?{query}", status=400)
+    request(port, "GET", "/api/videos", status=401)
+    request(port, "GET", "/api/videos", cookie=visitor, status=403)
+    request(port, "GET", "/api/videos?limit=2&", cookie=alice, status=400)
+    before = None
+    seen = []
+    while True:
+        query = "?limit=2" if before is None else f"?limit=2&before={before}"
+        page, _ = request(port, "GET", "/api/videos" + query, cookie=alice)
+        ids = [row["id"] for row in page["videos"]]
+        assert len(ids) == 2
+        seen.extend(ids)
+        assert len(seen) <= 6
+        before = page["next"]
+        if before is None:
+            break
+        assert before == ids[-1]
+    assert seen == [video_id(n) for n in (10, 9, 8, 6, 4, 1)]
     alice_index = owner_rows(port, alice)
     bob_index = owner_rows(port, bob)
     assert set(alice_index) == {video_id(n) for n in (1, 4, 6, 8, 9, 10)}
@@ -143,7 +160,21 @@ def check_uploads(port, alice, bob, visitor, private):
     route = f"/api/videos/{identifier}"
     request(port, "PATCH", route, {"title": "Not mine"}, bob, status=404)
     edit, _ = request(port, "PATCH", route, {"title": "Edited"}, alice)
-    assert edit["title"] == "Edited"
+    assert (edit["title"], edit["description"]) == ("Edited", "短い説明")
+    edit, _ = request(port, "PATCH", route, {"description": "Updated"}, alice)
+    assert (edit["title"], edit["description"]) == ("Edited", "Updated")
+    edit, _ = request(port, "PATCH", route, {"description": ""}, alice)
+    assert (edit["title"], edit["description"]) == ("Edited", "")
+
+    for method, path in (("POST", "/api/videos"), ("PATCH", route)):
+        body, _ = request(
+            port, method, path, {"title": "Cross-origin"}, alice,
+            {"Origin": "https://other.test"}, status=403,
+        )
+        assert body == {"error": "origin_denied"}
+        for duplicate in (b'{"title":"a","title":"b"}', b'{"title":"a","description":"","description":"b"}'):
+            request(port, method, path, duplicate, alice, {"Content-Type": "application/json"}, status=400)
+    request(port, "POST", "/api/videos", {"description": "No title"}, alice, status=400)
 
     upload(port, identifier, b"bytes", None, status=401)
     upload(port, identifier, b"bytes", visitor, status=403)
@@ -188,18 +219,46 @@ def check_uploads(port, alice, bob, visitor, private):
     return identifier, content, exhausted
 
 
+def check_session(port, visitor, visitor_subject):
+    request(port, "GET", "/auth/session", status=401)
+    session, _ = request(port, "GET", "/auth/session", cookie=visitor)
+    assert session == {"sub": visitor_subject}
+    request(port, "POST", "/auth/logout", {}, visitor, {"Origin": "https://other.test"}, status=403)
+    request(port, "GET", "/auth/session", cookie=visitor)
+    _, clear = request(port, "POST", "/auth/logout", {}, visitor)
+    assert "Max-Age=0" in clear
+    request(port, "GET", "/auth/session", cookie=visitor, status=401)
+
+
+def check_settings(build, env):
+    def rejected(settings, expected):
+        result = subprocess.run(
+            [build / "toro"], env=settings, capture_output=True, text=True, timeout=10,
+        )
+        assert result.returncode == 1 and expected in result.stdout, result
+
+    for origin in ("http://toro.test", ORIGIN + "/", "https://"):
+        rejected({**env, "TORO_ORIGIN": origin}, "TORO_ORIGIN")
+    with tempfile.TemporaryDirectory() as directory:
+        data = Path(directory)
+        data.chmod(0o750)
+        rejected({**env, "TORO_DATA": directory}, "TORO_DATA")
+        assert not list(data.iterdir())
+
+
 def main(build):
     with tempfile.TemporaryDirectory() as directory:
         data = Path(directory)
         private = data / "private"
         alice_subject = register(build, data, "alice")
         bob_subject = register(build, data, "bob")
-        register(build, data, "viewer")
+        visitor_subject = register(build, data, "viewer")
         env = {
             **os.environ, "TORO_DATA": directory, "TORO_ORIGIN": ORIGIN, "TORO_PORT": "0",
             "TORO_POSTERS": f"{alice_subject}\n{bob_subject}", "TORO_APP_BYTES": "128",
             "TORO_INGRESS_BYTES": "64", "TORO_DISK_BYTES": "96", "TORO_UPLOAD_MS": "1500",
         }
+        check_settings(build, env)
         subprocess.run(
             [build / "stage2-fixture"],
             env={**env, "TORO_FIXTURE_OWNER": alice_subject[1:], "TORO_FIXTURE_OTHER": bob_subject[1:]},
@@ -214,8 +273,9 @@ def main(build):
             alice = login(port, "alice")
             bob = login(port, "bob")
             visitor = login(port, "viewer")
-            check_catalog(port, alice, bob)
+            check_catalog(port, alice, bob, visitor)
             identifier, content, exhausted = check_uploads(port, alice, bob, visitor, private)
+            check_session(port, visitor, visitor_subject)
             with partial(port, exhausted, alice, length=8) as connection:
                 wait_for_partial(private, b"first")
                 process.kill()

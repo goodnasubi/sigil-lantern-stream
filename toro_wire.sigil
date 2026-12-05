@@ -13,13 +13,13 @@ pub struct Message {
   expect_continue: Bool,
 }
 
-pub fn monotonic_ms() -> Int
+pub fn monotonic_ms() -> Option<Int>
   intent "Read a boot-local monotonic clock for exclusive deadlines"
   requires none
   ensures none
   effects clock
 {
-  return clock.monotonic_nanos().unwrap_or(0) / 1000000;
+  return Some(clock.monotonic_nanos()? / 1000000);
 }
 
 pub fn now_unix() -> Option<Int>
@@ -86,7 +86,7 @@ pub fn read(stream: &TcpStream, count: Int, deadline: Int) -> Result<Bytes, Int>
   ensures none
   effects clock, net.server, task.spawn, task.suspend
 {
-  let remaining = deadline - monotonic_ms();
+  let remaining = deadline - monotonic_ms().ok_or(500)?;
   if remaining <= 0 {
     return Err(408);
   }
@@ -194,7 +194,7 @@ pub fn read_head(stream: &TcpStream, max_body: Int) -> Result<Message, Int>
   effects clock, net.server, task.spawn, task.suspend
 {
   let limits = http.default_limits();
-  let deadline = monotonic_ms() + limits.head_ms();
+  let deadline = monotonic_ms().ok_or(500)? + limits.head_ms();
   let mut data = Bytes.new();
   let mut end = 4;
   while data.byte_len() <= limits.head() {
@@ -238,7 +238,7 @@ pub fn read_body(stream: &TcpStream, message: &Message, deadline: Int, file: &Op
     body.extend(&chunk);
     chunk = Bytes.new();
   }
-  if monotonic_ms() >= deadline {
+  if monotonic_ms().ok_or(500)? >= deadline {
     return Err(408);
   }
   return Ok(body);

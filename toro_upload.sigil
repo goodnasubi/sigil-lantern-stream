@@ -187,7 +187,13 @@ pub fn recover(database: &mut Database, config: &Uploads, cutoff: Int, wall: Int
   while true {
     match next_receiving(&mut database, cutoff)? {
       Some(video) => {
-        if !recover_attempt(&mut database, &config, &video, wall)? {
+        if video.publication == Publication.Deleted {
+          let mut deleted = video;
+          deleted.receive_deadline = 0;
+          if !update_video(&mut database, &deleted)? {
+            return Err(DbError.Corrupt("Could not clear deleted receive deadline"));
+          }
+        } else if !recover_attempt(&mut database, &config, &video, wall)? {
           return Err(DbError.Corrupt("Invalid receiving index entry"));
         }
       }

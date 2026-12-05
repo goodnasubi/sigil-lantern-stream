@@ -109,7 +109,7 @@ pub fn params(query: &Bytes) -> Option<Params>
   ensures none
   effects none
 {
-  if query.byte_len() > 1024 {
+  if query.byte_len() > 1024 || query.get(query.byte_len() - 1) == Some(38) {
     return None;
   }
   let mut out = Params { title: None, after: None, limit: 20 };
@@ -168,8 +168,8 @@ pub fn public_cursor(text: &String) -> Option<Cursor>
 }
 
 pub struct Metadata {
-  title: String,
-  description: String,
+  title: Option<String>,
+  description: Option<String>,
 }
 
 pub fn metadata(body: &Bytes) -> Option<Metadata>
@@ -189,7 +189,7 @@ pub fn metadata(body: &Bytes) -> Option<Metadata>
       return None;
     }
   }
-  let mut out = Metadata { title: "", description: "" };
+  let mut out = Metadata { title: None, description: None };
   let mut i = 0;
   while i < fields.len() {
     let field = fields.get(i)?;
@@ -204,10 +204,16 @@ pub fn metadata(body: &Bytes) -> Option<Metadata>
     }
     match field.name() {
       "title" => {
-        out.title = value;
+        if out.title.is_some() || title_key(&value).is_none() {
+          return None;
+        }
+        out.title = Some(value);
       }
       "description" => {
-        out.description = value;
+        if out.description.is_some() || value.as_bytes().byte_len() > 2048 {
+          return None;
+        }
+        out.description = Some(value);
       }
       _ => {
         return None;
@@ -215,7 +221,7 @@ pub fn metadata(body: &Bytes) -> Option<Metadata>
     }
     i = i + 1;
   }
-  if title_key(&out.title).is_none() || out.description.as_bytes().byte_len() > 2048 {
+  if out.title.is_none() && out.description.is_none() {
     return None;
   }
   return Some(out);

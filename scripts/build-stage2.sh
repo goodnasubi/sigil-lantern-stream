@@ -38,8 +38,8 @@ cp "$rune"/sigil/rune*.sigil "$root/"
 cp "$stash"/stash/*.sigil "$root/stash/"
 cp "$repo"/contract.sigil "$repo"/toro_*.sigil "$root/"
 
-"$sigil" check --root "$root" "$root/toro_server.sigil"
-"$sigil" build --root "$root" "$root/toro_server.sigil" main -o "$out/toro"
+"$sigil" check --trust-base toro_server --root "$root" "$root/toro_server.sigil"
+"$sigil" build --trust-base toro_server --root "$root" "$root/toro_server.sigil" main -o "$out/toro"
 "$sigil" build --raw-argv --root "$root" "$root/rune_cli.sigil" main -o "$out/rune-cli"
 
 if [ "${TORO_TEST_FIXTURES:-0}" = 1 ]; then
