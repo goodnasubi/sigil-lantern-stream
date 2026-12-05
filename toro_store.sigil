@@ -1,0 +1,709 @@
+module toro_store
+  targets server
+  trust none
+
+use contract.Processing;
+use contract.Publication;
+use db.database.Database;
+use db.database.Tx;
+use db.database.begin_tx;
+use db.database.close_database;
+use db.database.open_database;
+use db.database.tx_commit;
+use db.database.tx_rollback;
+use db.error.DbError;
+use db.relation.ColumnDef;
+use db.relation.ScanOrder;
+use db.relation.column;
+use db.relation.rel_create_index;
+use db.relation.rel_create_table;
+use db.relation.rel_get;
+use db.relation.rel_insert;
+use db.relation.rel_replace;
+use db.relation.rel_scan;
+use db.relation.rel_scan_index;
+use db.relation.rel_table_exists;
+use db.types.Value;
+use db.types.tag_bool;
+use db.types.tag_bytes;
+use db.types.tag_int;
+use db.types.tag_str;
+
+pub struct Video {
+  id: Bytes,
+  owner: Bytes,
+  title: String,
+  description: String,
+  publication: Publication,
+  published_generation: Int,
+  created_at: Int,
+  updated_at: Int,
+  published_at: Int,
+  processing: Processing,
+  attempt: Bytes,
+  receive_deadline: Int,
+}
+
+pub struct Input {
+  id: Bytes,
+  operation: Bytes,
+  generation: Int,
+  original_ref: String,
+  size: Int,
+  digest: Bytes,
+  profile: Int,
+  dispatch_pending: Bool,
+  work_deadline: Int,
+  artifact_ref: String,
+  verified_length: Int,
+  processing: Processing,
+  failure: String,
+}
+
+fn read_bytes(row: &List<Value>, index: Int) -> Result<Bytes, DbError>
+  intent "Read a Bytes column in the Toro schema"
+  requires none
+  ensures none
+  effects none
+{
+  return match row.get(index) {
+    Some(Value.BytesVal(value)) => Ok(value.clone()),
+    _ => Err(DbError.Corrupt("Invalid Toro row")),
+  };
+}
+
+fn read_int(row: &List<Value>, index: Int) -> Result<Int, DbError>
+  intent "Read a Int column in the Toro schema"
+  requires none
+  ensures none
+  effects none
+{
+  return match row.get(index) {
+    Some(Value.IntVal(value)) => Ok(value),
+    _ => Err(DbError.Corrupt("Invalid Toro row")),
+  };
+}
+
+fn read_str(row: &List<Value>, index: Int) -> Result<String, DbError>
+  intent "Read a String column in the Toro schema"
+  requires none
+  ensures none
+  effects none
+{
+  return match row.get(index) {
+    Some(Value.StrVal(value)) => Ok(value.clone()),
+    _ => Err(DbError.Corrupt("Invalid Toro row")),
+  };
+}
+
+fn read_bool(row: &List<Value>, index: Int) -> Result<Bool, DbError>
+  intent "Read a Bool column in the Toro schema"
+  requires none
+  ensures none
+  effects none
+{
+  return match row.get(index) {
+    Some(Value.BoolVal(value)) => Ok(value),
+    _ => Err(DbError.Corrupt("Invalid Toro row")),
+  };
+}
+
+fn videos_columns() -> List<ColumnDef>
+  intent "Define the videos relation"
+  requires none
+  ensures none
+  effects none
+{
+  let mut cols = List.new();
+  cols.push(column("id", tag_bytes()));
+  cols.push(column("owner", tag_bytes()));
+  cols.push(column("title", tag_str()));
+  cols.push(column("description", tag_str()));
+  cols.push(column("publication", tag_int()));
+  cols.push(column("published_generation", tag_int()));
+  cols.push(column("created_at", tag_int()));
+  cols.push(column("updated_at", tag_int()));
+  cols.push(column("published_at", tag_int()));
+  cols.push(column("processing", tag_int()));
+  cols.push(column("attempt", tag_bytes()));
+  cols.push(column("receive_deadline", tag_int()));
+  cols.push(column("public_key", tag_bytes()));
+  cols.push(column("search_key", tag_bytes()));
+  cols.push(column("owner_key", tag_bytes()));
+  return cols;
+}
+
+fn encode_video(value: &Video) -> List<Value>
+  intent "Encode videos rows with their catalog keys"
+  requires none
+  ensures none
+  effects none
+{
+  let mut row = List.new();
+  row.push(Value.BytesVal(value.id.clone()));
+  row.push(Value.BytesVal(value.owner.clone()));
+  row.push(Value.StrVal(value.title.clone()));
+  row.push(Value.StrVal(value.description.clone()));
+  row.push(Value.IntVal(encode_publication(&value.publication)));
+  row.push(Value.IntVal(value.published_generation));
+  row.push(Value.IntVal(value.created_at));
+  row.push(Value.IntVal(value.updated_at));
+  row.push(Value.IntVal(value.published_at));
+  row.push(Value.IntVal(encode_processing(&value.processing)));
+  row.push(Value.BytesVal(value.attempt.clone()));
+  row.push(Value.IntVal(value.receive_deadline));
+  row.push(Value.BytesVal(published_key(&value, &Bytes.new())));
+  row.push(Value.BytesVal(published_key(&value, &title_prefix(&value.title))));
+  row.push(Value.BytesVal(owner_key(&value)));
+  return row;
+}
+
+fn decode_video(row: &List<Value>) -> Result<Video, DbError>
+  intent "Decode stored videos rows"
+  requires none
+  ensures none
+  effects none
+{
+  return Ok(Video { id: read_bytes(&row, 0)?, owner: read_bytes(&row, 1)?, title: read_str(&row, 2)?, description: read_str(&row, 3)?, publication: decode_publication(read_int(&row, 4)?)?, published_generation: read_int(&row, 5)?, created_at: read_int(&row, 6)?, updated_at: read_int(&row, 7)?, published_at: read_int(&row, 8)?, processing: decode_processing(read_int(&row, 9)?)?, attempt: read_bytes(&row, 10)?, receive_deadline: read_int(&row, 11)? });
+}
+
+fn inputs_columns() -> List<ColumnDef>
+  intent "Define the inputs relation"
+  requires none
+  ensures none
+  effects none
+{
+  let mut cols = List.new();
+  cols.push(column("id", tag_bytes()));
+  cols.push(column("operation", tag_bytes()));
+  cols.push(column("generation", tag_int()));
+  cols.push(column("original_ref", tag_str()));
+  cols.push(column("size", tag_int()));
+  cols.push(column("digest", tag_bytes()));
+  cols.push(column("profile", tag_int()));
+  cols.push(column("dispatch_pending", tag_bool()));
+  cols.push(column("work_deadline", tag_int()));
+  cols.push(column("artifact_ref", tag_str()));
+  cols.push(column("verified_length", tag_int()));
+  cols.push(column("processing", tag_int()));
+  cols.push(column("failure", tag_str()));
+  return cols;
+}
+
+fn encode_input(value: &Input) -> List<Value>
+  intent "Encode inputs rows with their catalog keys"
+  requires none
+  ensures none
+  effects none
+{
+  let mut row = List.new();
+  row.push(Value.BytesVal(value.id.clone()));
+  row.push(Value.BytesVal(value.operation.clone()));
+  row.push(Value.IntVal(value.generation));
+  row.push(Value.StrVal(value.original_ref.clone()));
+  row.push(Value.IntVal(value.size));
+  row.push(Value.BytesVal(value.digest.clone()));
+  row.push(Value.IntVal(value.profile));
+  row.push(Value.BoolVal(value.dispatch_pending));
+  row.push(Value.IntVal(value.work_deadline));
+  row.push(Value.StrVal(value.artifact_ref.clone()));
+  row.push(Value.IntVal(value.verified_length));
+  row.push(Value.IntVal(encode_processing(&value.processing)));
+  row.push(Value.StrVal(value.failure.clone()));
+  return row;
+}
+
+fn decode_input(row: &List<Value>) -> Result<Input, DbError>
+  intent "Decode stored inputs rows"
+  requires none
+  ensures none
+  effects none
+{
+  return Ok(Input { id: read_bytes(&row, 0)?, operation: read_bytes(&row, 1)?, generation: read_int(&row, 2)?, original_ref: read_str(&row, 3)?, size: read_int(&row, 4)?, digest: read_bytes(&row, 5)?, profile: read_int(&row, 6)?, dispatch_pending: read_bool(&row, 7)?, work_deadline: read_int(&row, 8)?, artifact_ref: read_str(&row, 9)?, verified_length: read_int(&row, 10)?, processing: decode_processing(read_int(&row, 11)?)?, failure: read_str(&row, 12)? });
+}
+
+pub fn title_key(title: &String) -> Option<Bytes>
+  intent "Trim ASCII whitespace, collapse internal whitespace and fold ASCII case, preserving other UTF-8"
+  requires none
+  ensures none
+  effects none
+{
+  let source = title.as_bytes();
+  if source.byte_len() > 256 {
+    return None;
+  }
+  let mut key = Bytes.new();
+  let mut space = false;
+  let mut i = 0;
+  while i < source.byte_len() {
+    let c = source.get(i).unwrap_or(0);
+    if c == 32 || (c >= 9 && c <= 13) {
+      space = key.byte_len() > 0;
+    } else {
+      if c < 32 || c == 127 {
+        return None;
+      }
+      if space {
+        key.push(32);
+      }
+      space = false;
+      if c >= 65 && c <= 90 {
+        key.push(c + 32);
+      } else {
+        key.push(c);
+      }
+    }
+    i = i + 1;
+  }
+  if key.byte_len() == 0 {
+    return None;
+  }
+  return Some(key);
+}
+
+fn title_prefix(title: &String) -> Bytes
+  intent "Terminate the equality key before the sort key"
+  requires none
+  ensures none
+  effects none
+{
+  let mut key = title_key(&title).unwrap_or(Bytes.new());
+  key.push(0);
+  return key;
+}
+
+pub struct Cursor {
+  published_at: Int,
+  id: Bytes,
+}
+
+fn order_key(prefix: &Bytes, cursor: &Cursor) -> Bytes
+  intent "Encode nonnegative time and video ID in sigil-database byte sort order"
+  requires none
+  ensures none
+  effects none
+{
+  let mut key = prefix.clone();
+  let mut i = 7;
+  while i >= 0 {
+    key.push(cursor.published_at >> 8 * i & 255);
+    i = i - 1;
+  }
+  key.extend(&cursor.id);
+  return key;
+}
+
+fn published_key(video: &Video, prefix: &Bytes) -> Bytes
+  intent "Only published rows have a public membership key"
+  requires none
+  ensures none
+  effects none
+{
+  if video.publication != Publication.Published {
+    return Bytes.new();
+  }
+  let mut key = "p".as_bytes();
+  key.extend(&prefix);
+  return order_key(&key, &Cursor { published_at: video.published_at, id: video.id.clone() });
+}
+
+fn owner_key(video: &Video) -> Bytes
+  intent "Deleted rows are absent from the owner index range"
+  requires none
+  ensures none
+  effects none
+{
+  if video.publication == Publication.Deleted {
+    return Bytes.new();
+  }
+  let mut key = video.owner.clone();
+  key.extend(&video.id);
+  return key;
+}
+
+fn repeated(value: Int, size: Int) -> Bytes
+  intent "Build inclusive index range endpoints"
+  requires none
+  ensures none
+  effects none
+{
+  let mut bytes = Bytes.new();
+  let mut i = 0;
+  while i < size {
+    bytes.push(value);
+    i = i + 1;
+  }
+  return bytes;
+}
+
+fn ensure_schema(database: &Database, tx: &mut Tx) -> Result<Bool, DbError>
+  intent "Install both relations and their indexes atomically"
+  requires none
+  ensures none
+  effects fs
+{
+  if rel_table_exists(&database, &mut tx, &"videos")? {
+    return Ok(false);
+  }
+  let _ = rel_create_table(&database, &mut tx, &"videos", &videos_columns(), &"id")?;
+  let _ = rel_create_table(&database, &mut tx, &"inputs", &inputs_columns(), &"id")?;
+  let _ = rel_create_index(&database, &mut tx, &"video_public", &"videos", &"public_key", false)?;
+  let _ = rel_create_index(&database, &mut tx, &"video_search", &"videos", &"search_key", false)?;
+  let _ = rel_create_index(&database, &mut tx, &"video_owner", &"videos", &"owner_key", false)?;
+  let _ = rel_create_index(&database, &mut tx, &"video_receive", &"videos", &"receive_deadline", false)?;
+  return Ok(true);
+}
+
+pub fn open(dir: String) -> Result<Database, DbError>
+  intent "Open the Toro v1 database and finish WAL recovery before file reconciliation"
+  requires none
+  ensures none
+  effects fs
+{
+  let id = sha256(&"toro/metadata/v1".as_bytes()).slice(0, 16).unwrap_or(Bytes.new());
+  let mut database = open_database(dir, id)?;
+  let setup = open_schema(&mut database);
+  match setup {
+    Err(e) => {
+      let _ = close_database(database);
+      return Err(e);
+    }
+    Ok(_) => {
+      return Ok(database);
+    }
+  }
+}
+
+fn open_schema(database: &mut Database) -> Result<Bool, DbError>
+  intent "Finish the schema transaction on every path"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut tx = begin_tx(&mut database)?;
+  let setup = ensure_schema(&database, &mut tx);
+  return finish_write(&mut database, &mut tx, setup);
+}
+
+fn finish_write(database: &mut Database, tx: &mut Tx, updated: Result<Bool, DbError>) -> Result<Bool, DbError>
+  intent "Make updates durable or roll back a failed operation"
+  requires none
+  ensures none
+  effects fs
+{
+  let answer = match updated {
+    Ok(true) => tx_commit(&mut tx, &mut database),
+    Ok(false) => tx_rollback(&mut tx, &mut database),
+    Err(e) => Err(e),
+  };
+  if answer.is_err() {
+    let _ = tx_rollback(&mut tx, &mut database);
+  }
+  return answer;
+}
+
+pub fn get_video(database: &mut Database, id: &Bytes) -> Result<Option<Video>, DbError>
+  intent "Read a video by its opaque primary key"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut tx = begin_tx(&mut database)?;
+  let answer = rel_get(&database, &mut tx, &"videos", &Value.BytesVal(id.clone()));
+  let _ = tx_rollback(&mut tx, &mut database);
+  return match answer? {
+    Some(row) => Ok(Some(decode_video(&row)?)),
+    None => Ok(None),
+  };
+}
+
+pub fn get_input(database: &mut Database, id: &Bytes) -> Result<Option<Input>, DbError>
+  intent "Read the committed input for a video"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut tx = begin_tx(&mut database)?;
+  let answer = rel_get(&database, &mut tx, &"inputs", &Value.BytesVal(id.clone()));
+  let _ = tx_rollback(&mut tx, &mut database);
+  return match answer? {
+    Some(row) => Ok(Some(decode_input(&row)?)),
+    None => Ok(None),
+  };
+}
+
+pub fn insert_video(database: &mut Database, video: &Video) -> Result<Bool, DbError>
+  intent "Insert a new draft without overwriting a primary key"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut tx = begin_tx(&mut database)?;
+  let answer = rel_insert(&database, &mut tx, &"videos", &encode_video(&video));
+  return finish_write(&mut database, &mut tx, answer);
+}
+
+pub fn update_video(database: &mut Database, video: &Video) -> Result<Bool, DbError>
+  intent "Persist the serialized metadata update"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut tx = begin_tx(&mut database)?;
+  let answer = rel_replace(&database, &mut tx, &"videos", &encode_video(&video));
+  return finish_write(&mut database, &mut tx, answer);
+}
+
+fn apply_input(database: &Database, tx: &mut Tx, video: &Video, input: &Input) -> Result<Bool, DbError>
+  intent "Update the video and input alongside the durable dispatch intent"
+  requires none
+  ensures none
+  effects fs
+{
+  let _ = rel_insert(&database, &mut tx, &"inputs", &encode_input(&input))?;
+  return rel_replace(&database, &mut tx, &"videos", &encode_video(&video));
+}
+
+pub fn finish_input(database: &mut Database, video: &Video, input: &Input) -> Result<Bool, DbError>
+  intent "Commit the input and its dispatch intent in one transaction"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut tx = begin_tx(&mut database)?;
+  let answer = apply_input(&database, &mut tx, &video, &input);
+  return finish_write(&mut database, &mut tx, answer);
+}
+
+pub fn next_receiving(database: &mut Database, deadline: Int) -> Result<Option<Video>, DbError>
+  intent "Find the next persisted receive whose deadline is in the recovery window"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut tx = begin_tx(&mut database)?;
+  let answer = rel_scan_index(&database, &mut tx, &"video_receive", &Some(Value.IntVal(1)), &Some(Value.IntVal(deadline)), &ScanOrder.Asc, 1);
+  let _ = tx_rollback(&mut tx, &mut database);
+  return match answer?.get(0) {
+    Some(row) => Ok(Some(decode_video(&row)?)),
+    None => Ok(None),
+  };
+}
+
+fn batch_row(rows: &List<List<Value>>, index: Int) -> Result<List<Value>, DbError>
+  intent "Read a row from a bounded scan batch"
+  requires none
+  ensures none
+  effects none
+{
+  return match rows.get(index) {
+    Some(row) => Ok(row.clone()),
+    None => Err(DbError.Corrupt("Missing scan row")),
+  };
+}
+
+pub fn original_usage(database: &mut Database) -> Result<Int, DbError>
+  intent "Rebuild committed file usage from the input relation in bounded batches"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut total = 0;
+  let mut after = Bytes.new();
+  while true {
+    let mut tx = begin_tx(&mut database)?;
+    let answer = rel_scan(&database, &mut tx, &"inputs", &Some(Value.BytesVal(after.clone())), &None, &ScanOrder.Asc, 65);
+    let _ = tx_rollback(&mut tx, &mut database);
+    let rows = answer?;
+    let mut i = 0;
+    while i < rows.len() {
+      let row = batch_row(&rows, i)?;
+      let id = read_bytes(&row, 0)?;
+      if id != after {
+        let input = decode_input(&row)?;
+        if input.size <= 0 || total > 9223372036854775807 - input.size {
+          return Err(DbError.Corrupt("Invalid original usage"));
+        }
+        total = total + input.size;
+      }
+      i = i + 1;
+    }
+    if rows.len() < 65 {
+      return Ok(total);
+    }
+    after = read_bytes(&batch_row(&rows, 64)?, 0)?;
+  }
+  return Ok(total);
+}
+
+pub struct Page {
+  videos: List<Video>,
+  has_more: Bool,
+}
+
+pub fn public_page(database: &mut Database, title: &Option<String>, before: &Option<Cursor>, limit: Int) -> Result<Page, DbError>
+  intent "Order published rows by time and ID descending within an optional exact title range"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut prefix = "p".as_bytes();
+  let mut index = "video_public";
+  match title {
+    Some(search_term) => {
+      let key = title_key(&search_term).ok_or(DbError.Limit("Invalid search title"))?;
+      prefix.extend(&key);
+      prefix.push(0);
+      index = "video_search";
+    }
+    None => {}
+  }
+  let lo = order_key(&prefix, &Cursor { published_at: 0, id: repeated(0, 16) });
+  let mut hi = order_key(&prefix, &Cursor { published_at: 9223372036854775807, id: repeated(255, 16) });
+  let mut exclusive = false;
+  match before {
+    Some(cursor) => {
+      if cursor.published_at < 0 || cursor.id.byte_len() != 16 {
+        return Err(DbError.Limit("Invalid cursor"));
+      }
+      hi = order_key(&prefix, &cursor);
+      exclusive = true;
+    }
+    None => {}
+  }
+  return index_page(&mut database, &index, &lo, &hi, exclusive, limit);
+}
+
+pub fn owner_page(database: &mut Database, owner: &Bytes, before: &Option<Bytes>, limit: Int) -> Result<Page, DbError>
+  intent "List an authenticated owner's live videos by descending ID"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut lo = owner.clone();
+  lo.extend(&repeated(0, 16));
+  let mut hi = owner.clone();
+  hi.extend(&before.clone().unwrap_or(repeated(255, 16)));
+  return index_page(&mut database, &"video_owner", &lo, &hi, before.is_some(), limit);
+}
+
+fn index_page(database: &mut Database, index: &String, lo: &Bytes, hi: &Bytes, exclusive: Bool, limit: Int) -> Result<Page, DbError>
+  intent "Respect the public answer limit and make the inclusive index cursor exclusive"
+  requires none
+  ensures none
+  effects fs
+{
+  if limit < 1 || limit > 50 {
+    return Err(DbError.Limit("Page limit must be 1 through 50"));
+  }
+  let mut tx = begin_tx(&mut database)?;
+  let answer = rel_scan_index(&database, &mut tx, &index, &Some(Value.BytesVal(lo.clone())), &Some(Value.BytesVal(hi.clone())), &ScanOrder.Desc, limit + 2);
+  let _ = tx_rollback(&mut tx, &mut database);
+  let rows = answer?;
+  let mut page = List.new();
+  let mut i = 0;
+  while i < rows.len() && page.len() < limit {
+    let video = decode_video(&batch_row(&rows, i)?)?;
+    let key = match index.clone() {
+      "video_public" => published_key(&video, &Bytes.new()),
+      "video_search" => published_key(&video, &title_prefix(&video.title)),
+      _ => owner_key(&video),
+    };
+    if !(i == 0 && exclusive && key == hi.clone()) {
+      page.push(video);
+    }
+    i = i + 1;
+  }
+  return Ok(Page { videos: page, has_more: i < rows.len() });
+}
+
+pub fn new_draft(id: Bytes, owner: Bytes, title: String, description: String, now: Int) -> Video
+  intent "Build an unpublished draft record"
+  requires none
+  ensures none
+  effects none
+{
+  return Video { id: id, owner: owner, title: title, description: description, publication: Publication.Unpublished, published_generation: 0, created_at: now, updated_at: now, published_at: 0, processing: Processing.Draft, attempt: Bytes.new(), receive_deadline: 0 };
+}
+
+pub fn queued_input(id: Bytes, operation: Bytes, original: String, size: Int, digest: Bytes) -> Input
+  intent "Build a first-generation input with durable dispatch intent"
+  requires none
+  ensures none
+  effects none
+{
+  return Input { id: id, operation: operation, generation: 1, original_ref: original, size: size, digest: digest, profile: 1, dispatch_pending: true, work_deadline: 0, artifact_ref: "", verified_length: 0, processing: Processing.Queued, failure: "" };
+}
+
+pub fn cursor(time: Int, id: Bytes) -> Cursor
+  intent "Bind both public ordering components"
+  requires none
+  ensures none
+  effects none
+{
+  return Cursor { published_at: time, id: id };
+}
+
+fn encode_publication(value: &Publication) -> Int
+  intent "Store stable numeric publication codes"
+  requires none
+  ensures none
+  effects none
+{
+  return match value {
+    Publication.Unpublished => 0,
+    Publication.Publishing => 1,
+    Publication.Published => 2,
+    Publication.Unpublishing => 3,
+    Publication.Deleted => 4,
+  };
+}
+
+fn decode_publication(code: Int) -> Result<Publication, DbError>
+  intent "Reject unknown publication codes"
+  requires none
+  ensures none
+  effects none
+{
+  return match code {
+    0 => Ok(Publication.Unpublished),
+    1 => Ok(Publication.Publishing),
+    2 => Ok(Publication.Published),
+    3 => Ok(Publication.Unpublishing),
+    4 => Ok(Publication.Deleted),
+    _ => Err(DbError.Corrupt("Invalid publication code")),
+  };
+}
+
+fn encode_processing(value: &Processing) -> Int
+  intent "Store stable numeric processing codes"
+  requires none
+  ensures none
+  effects none
+{
+  return match value {
+    Processing.Draft => 0,
+    Processing.Receiving => 1,
+    Processing.Queued => 2,
+    Processing.Processing => 3,
+    Processing.Ready => 4,
+    Processing.Failed => 5,
+  };
+}
+
+fn decode_processing(code: Int) -> Result<Processing, DbError>
+  intent "Reject unknown processing codes"
+  requires none
+  ensures none
+  effects none
+{
+  return match code {
+    0 => Ok(Processing.Draft),
+    1 => Ok(Processing.Receiving),
+    2 => Ok(Processing.Queued),
+    3 => Ok(Processing.Processing),
+    4 => Ok(Processing.Ready),
+    5 => Ok(Processing.Failed),
+    _ => Err(DbError.Corrupt("Invalid processing code")),
+  };
+}

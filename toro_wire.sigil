@@ -1,0 +1,257 @@
+module toro_wire
+  targets server
+  trust none
+
+use rune_http.decimal;
+use rune_http.json_response;
+
+pub struct Message {
+  request: HttpRequest,
+  raw_head: Bytes,
+  initial: Bytes,
+  size: Int,
+  expect_continue: Bool,
+}
+
+pub fn monotonic_ms() -> Int
+  intent "Read a boot-local monotonic clock for exclusive deadlines"
+  requires none
+  ensures none
+  effects clock
+{
+  return clock.monotonic_nanos().unwrap_or(0) / 1000000;
+}
+
+pub fn now_unix() -> Option<Int>
+  intent "Supply wall time for rune-auth and persistent metadata"
+  requires none
+  ensures none
+  effects clock
+{
+  return clock.unix_seconds();
+}
+
+pub fn failure(status: Int, code: &String) -> HttpResponse
+  intent "Return a fixed JSON error"
+  requires none
+  ensures none
+  effects none
+{
+  return json_response(status, "{\"error\":\"".as_bytes().concat(&code.as_bytes()).concat(&"\"}".as_bytes()).to_string_utf8().unwrap_or(""));
+}
+
+pub fn send(stream: &TcpStream, data: &Bytes) -> Bool
+  intent "Bound each response write independently"
+  requires none
+  ensures none
+  effects clock, net.server, task.spawn, task.suspend
+{
+  return match task.timeout(3000, || stream.write_all(&data)) {
+    Some(Ok(_)) => true,
+    _ => false,
+  };
+}
+
+pub fn send_response(stream: &TcpStream, response: &HttpResponse)
+  intent "Write a response from application and rune-auth headers and close framing"
+  requires none
+  ensures none
+  effects clock, net.server, task.spawn, task.suspend
+{
+  let mut wire = "HTTP/1.1 ".as_bytes().concat(&decimal(response.status()).as_bytes()).concat(&" Response\r\n".as_bytes());
+  let headers = response.headers();
+  let mut i = 0;
+  while i < headers.len() {
+    match headers.get(i) {
+      Some(header) => {
+        wire.extend(&header.name().as_bytes());
+        wire.extend(&": ".as_bytes());
+        wire.extend(&header.value());
+        wire.extend(&"\r\n".as_bytes());
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  let body = response.body();
+  wire.extend(&"Content-Length: ".as_bytes().concat(&decimal(body.byte_len()).as_bytes()).concat(&"\r\nConnection: close\r\n\r\n".as_bytes()));
+  if send(&stream, &wire) {
+    let _ = send(&stream, &body);
+  }
+}
+
+pub fn read(stream: &TcpStream, count: Int, deadline: Int) -> Result<Bytes, Int>
+  intent "Read a bounded chunk before an absolute deadline"
+  requires none
+  ensures none
+  effects clock, net.server, task.spawn, task.suspend
+{
+  let remaining = deadline - monotonic_ms();
+  if remaining <= 0 {
+    return Err(408);
+  }
+  match task.timeout(remaining, || stream.read(count)) {
+    Some(Ok(chunk)) => {
+      if chunk.byte_len() == 0 {
+        return Err(400);
+      }
+      return Ok(chunk);
+    }
+    Some(Err(_)) => {
+      return Err(400);
+    }
+    None => {
+      return Err(408);
+    }
+  }
+}
+
+fn request_from_head(head: &HttpRequestHead) -> Result<HttpRequest, Int>
+  intent "Pass verified headers to rune-auth before reading a body"
+  requires none
+  ensures none
+  effects none
+{
+  let mut wire = head.method().as_bytes();
+  wire.push(32);
+  wire.extend(&head.target());
+  wire.extend(&" HTTP/1.0\r\n".as_bytes());
+  let headers = head.headers();
+  let mut i = 0;
+  while i < headers.len() {
+    match headers.get(i) {
+      Some(header) => {
+        let name = header.name();
+        if name != "content-length" && name != "expect" && name != "transfer-encoding" {
+          wire.extend(&name.as_bytes());
+          wire.extend(&": ".as_bytes());
+          wire.extend(&header.value());
+          wire.extend(&"\r\n".as_bytes());
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  wire.extend(&"\r\n".as_bytes());
+  return parsed_request(&wire);
+}
+
+fn parsed_request(wire: &Bytes) -> Result<HttpRequest, Int>
+  intent "Use std.http to materialize an ordinary bounded request"
+  requires none
+  ensures none
+  effects none
+{
+  let mut parser = http.parser(&http.default_limits());
+  return match parser.feed(&wire, 0).map_err(|error| error.status())? {
+    HttpProgress.Done(request, _) => Ok(request),
+    HttpProgress.NeedMore => Err(400),
+  };
+}
+
+pub fn full_request(message: &Message, body: &Bytes) -> Result<HttpRequest, Int>
+  intent "Materialize the original request and its validated body for rune-auth"
+  requires none
+  ensures none
+  effects none
+{
+  return parsed_request(&message.raw_head.concat(&body));
+}
+
+fn parse_head(data: &Bytes, end: Int, max_body: Int) -> Result<Message, Int>
+  intent "Validate HTTP framing with std.http before admitting content"
+  requires none
+  ensures none
+  effects none
+{
+  let mut parser = http.parser(&http.default_limits().with_body(max_body));
+  let head_bytes = data.slice(0, end).map_err(|error| 400)?;
+  let mut size = 0;
+  let progress = parser.feed(&head_bytes, 0).map_err(|error| error.status())?;
+  match parser.request_head() {
+    Some(head) => {
+      if head.header(&"transfer-encoding").is_some() {
+        return Err(411);
+      }
+      size = head.header(&"content-length").ok_or(411)?.to_string_utf8().map_err(|error| 400)?.parse_int().map_err(|error| 400)?;
+    }
+    None => {}
+  }
+  let request = match progress {
+    HttpProgress.Done(request, _) => Ok(request),
+    HttpProgress.NeedMore => request_from_head(&parser.request_head().ok_or(400)?),
+  }?;
+  let expect_continue = parser.wants_continue();
+  let initial = data.slice(end, data.byte_len()).map_err(|error| 400)?;
+  return Ok(Message { request: request, raw_head: head_bytes, initial: initial, size: size, expect_continue: expect_continue });
+}
+
+pub fn read_head(stream: &TcpStream, max_body: Int) -> Result<Message, Int>
+  intent "Read only one request's bounded header and at most one prefetched body chunk"
+  requires none
+  ensures none
+  effects clock, net.server, task.spawn, task.suspend
+{
+  let limits = http.default_limits();
+  let deadline = monotonic_ms() + limits.head_ms();
+  let mut data = Bytes.new();
+  let mut end = 4;
+  while data.byte_len() <= limits.head() {
+    let chunk = read(&stream, 4096, deadline)?;
+    data.extend(&chunk);
+    while end <= data.byte_len() {
+      if data.get(end - 4) == Some(13) && data.get(end - 3) == Some(10) && data.get(end - 2) == Some(13) && data.get(end - 1) == Some(10) {
+        return parse_head(&data, end, max_body);
+      }
+      end = end + 1;
+    }
+  }
+  return Err(431);
+}
+
+pub fn read_body(stream: &TcpStream, message: &Message, deadline: Int, file: &Option<File>) -> Result<Bytes, Int>
+  intent "Consume exactly Content-Length, optionally writing each chunk to the private temporary file"
+  requires none
+  ensures none
+  effects clock, fs, net.server, task.spawn, task.suspend
+{
+  if message.expect_continue && !send(&stream, &"HTTP/1.1 100 Continue\r\n\r\n".as_bytes()) {
+    return Err(400);
+  }
+  let mut body = Bytes.new();
+  let mut chunk = message.initial.clone();
+  while body.byte_len() < message.size {
+    let remaining = message.size - body.byte_len();
+    if chunk.byte_len() == 0 {
+      chunk = read(&stream, min(remaining, 65536), deadline)?;
+    }
+    if chunk.byte_len() > remaining {
+      chunk = chunk.slice(0, remaining).map_err(|error| 400)?;
+    }
+    match file {
+      Some(output) => {
+        let _ = output.write_all_at(&chunk, body.byte_len()).map_err(|error| 507)?;
+      }
+      None => {}
+    }
+    body.extend(&chunk);
+    chunk = Bytes.new();
+  }
+  if monotonic_ms() >= deadline {
+    return Err(408);
+  }
+  return Ok(body);
+}
+
+fn min(a: Int, b: Int) -> Int
+  intent "Bound read size by the remaining request bytes"
+  requires none
+  ensures none
+  effects none
+{
+  if a < b {
+    return a;
+  }
+  return b;
+}

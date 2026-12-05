@@ -1,0 +1,307 @@
+module toro_catalog
+  targets server
+  trust none
+
+use contract.Processing;
+use contract.Publication;
+use rune_auth.hex;
+use rune_http.decimal;
+use toro_store.Cursor;
+use toro_store.Page;
+use toro_store.Video;
+use toro_store.cursor;
+use toro_store.title_key;
+use toro_wire.failure;
+
+pub fn hex_digit(c: Int) -> Option<Int>
+  intent "Decode a hexadecimal digit"
+  requires none
+  ensures none
+  effects none
+{
+  if c >= 48 && c <= 57 {
+    return Some(c - 48);
+  }
+  if c >= 97 && c <= 102 {
+    return Some(c - 87);
+  }
+  if c >= 65 && c <= 70 {
+    return Some(c - 55);
+  }
+  return None;
+}
+
+pub fn parse_id(text: &Bytes) -> Option<Bytes>
+  intent "Decode a 128-bit opaque ID from its path or operation header representation"
+  requires none
+  ensures none
+  effects none
+{
+  if text.byte_len() != 32 {
+    return None;
+  }
+  let mut id = Bytes.new();
+  let mut i = 0;
+  while i < 32 {
+    let high = hex_digit(text.get(i).unwrap_or(0))?;
+    let low = hex_digit(text.get(i + 1).unwrap_or(0))?;
+    id.push(high * 16 + low);
+    i = i + 2;
+  }
+  return Some(id);
+}
+
+pub fn id_text(id: &Bytes) -> String
+  intent "Render an opaque ID for HTTP"
+  requires none
+  ensures none
+  effects none
+{
+  return hex(&id).to_string_utf8().unwrap_or("");
+}
+
+fn decode_query(value: &Bytes) -> Option<String>
+  intent "Decode form-style URL query bytes as UTF-8"
+  requires none
+  ensures none
+  effects none
+{
+  let mut decoded = Bytes.new();
+  let mut i = 0;
+  while i < value.byte_len() {
+    let c = value.get(i).unwrap_or(0);
+    if c == 37 {
+      let high = hex_digit(value.get(i + 1)?)?;
+      let low = hex_digit(value.get(i + 2)?)?;
+      decoded.push(high * 16 + low);
+      i = i + 2;
+    } else if c == 43 {
+      decoded.push(32);
+    } else {
+      decoded.push(c);
+    }
+    i = i + 1;
+  }
+  return value_string(&decoded);
+}
+
+fn value_string(bytes: &Bytes) -> Option<String>
+  intent "Convert valid UTF-8 bytes into a String"
+  requires none
+  ensures none
+  effects none
+{
+  return match bytes.to_string_utf8() {
+    Ok(text) => Some(text),
+    Err(_) => None,
+  };
+}
+
+pub struct Params {
+  title: Option<String>,
+  after: Option<String>,
+  limit: Int,
+}
+
+pub fn params(query: &Bytes) -> Option<Params>
+  intent "Validate bounded catalog parameters and reject ambiguous duplicates"
+  requires none
+  ensures none
+  effects none
+{
+  if query.byte_len() > 1024 {
+    return None;
+  }
+  let mut out = Params { title: None, after: None, limit: 20 };
+  let mut explicit_limit = false;
+  let mut i = 0;
+  while i < query.byte_len() {
+    let start = i;
+    while i < query.byte_len() && query.get(i) != Some(61) && query.get(i) != Some(38) {
+      i = i + 1;
+    }
+    if query.get(i) != Some(61) {
+      return None;
+    }
+    let name = query.slice(start, i).unwrap_or(Bytes.new());
+    i = i + 1;
+    let start_value = i;
+    while i < query.byte_len() && query.get(i) != Some(38) {
+      i = i + 1;
+    }
+    let value = decode_query(&query.slice(start_value, i).unwrap_or(Bytes.new()))?;
+    if name == "q".as_bytes() && out.title.is_none() && title_key(&value).is_some() {
+      out.title = Some(value);
+    } else if name == "before".as_bytes() && out.after.is_none() {
+      out.after = Some(value);
+    } else if name == "limit".as_bytes() && !explicit_limit {
+      out.limit = value.parse_int().unwrap_or(0);
+      explicit_limit = true;
+    } else {
+      return None;
+    }
+    i = i + 1;
+  }
+  if out.limit < 1 || out.limit > 50 {
+    return None;
+  }
+  return Some(out);
+}
+
+pub fn public_cursor(text: &String) -> Option<Cursor>
+  intent "Parse the published time and video ID from an exclusive cursor"
+  requires none
+  ensures none
+  effects none
+{
+  let bytes = text.as_bytes();
+  let split = bytes.byte_len() - 33;
+  if split < 1 || split > 19 || bytes.get(split) != Some(46) {
+    return None;
+  }
+  let time = bytes.slice(0, split).unwrap_or(Bytes.new()).to_string_utf8().unwrap_or("").parse_int().unwrap_or(-1);
+  if time < 0 {
+    return None;
+  }
+  let id = parse_id(&bytes.slice(split + 1, bytes.byte_len()).unwrap_or(Bytes.new()))?;
+  return Some(cursor(time, id));
+}
+
+pub struct Metadata {
+  title: String,
+  description: String,
+}
+
+pub fn metadata(body: &Bytes) -> Option<Metadata>
+  intent "Read bounded title and description from a strict JSON object"
+  requires none
+  ensures none
+  effects none
+{
+  let parsed = json.parse(&body).ok()?;
+  let nodes = parsed.nodes();
+  let mut fields = List.new();
+  match nodes.get(parsed.root()) {
+    Some(JsonNode.Object(value)) => {
+      fields = value.clone();
+    }
+    _ => {
+      return None;
+    }
+  }
+  let mut out = Metadata { title: "", description: "" };
+  let mut i = 0;
+  while i < fields.len() {
+    let field = fields.get(i)?;
+    let mut value = "";
+    match nodes.get(field.index()) {
+      Some(JsonNode.Str(text)) => {
+        value = text.clone();
+      }
+      _ => {
+        return None;
+      }
+    }
+    match field.name() {
+      "title" => {
+        out.title = value;
+      }
+      "description" => {
+        out.description = value;
+      }
+      _ => {
+        return None;
+      }
+    }
+    i = i + 1;
+  }
+  if title_key(&out.title).is_none() || out.description.as_bytes().byte_len() > 2048 {
+    return None;
+  }
+  return Some(out);
+}
+
+fn quoted(text: &String) -> Bytes
+  intent "Use the standard JSON serializer for all metadata strings"
+  requires none
+  ensures none
+  effects none
+{
+  let mut nodes = List.new();
+  nodes.push(JsonNode.Str(text.clone()));
+  let answer = json.stringify(&JsonValue.new(nodes, 0)).unwrap_or(Bytes.new());
+  return answer;
+}
+
+pub fn video_json(video: &Video, owner: Bool) -> Bytes
+  intent "Expose only public metadata anonymously and include workflow status for the owner"
+  requires none
+  ensures none
+  effects none
+{
+  let mut row = "{\"id\":".as_bytes().concat(&quoted(&id_text(&video.id))).concat(&",\"title\":".as_bytes()).concat(&quoted(&video.title)).concat(&",\"description\":".as_bytes()).concat(&quoted(&video.description));
+  if owner {
+    let processing = match video.processing {
+      Processing.Draft => "draft",
+      Processing.Receiving => "receiving",
+      Processing.Queued => "queued",
+      Processing.Processing => "processing",
+      Processing.Ready => "ready",
+      Processing.Failed => "failed",
+    };
+    let publication = match video.publication {
+      Publication.Unpublished => "unpublished",
+      Publication.Publishing => "publishing",
+      Publication.Published => "published",
+      Publication.Unpublishing => "unpublishing",
+      Publication.Deleted => "deleted",
+    };
+    row = row.concat(&",\"processing\":".as_bytes()).concat(&quoted(&processing)).concat(&",\"publication\":".as_bytes()).concat(&quoted(&publication));
+  } else {
+    row = row.concat(&",\"published_at\":".as_bytes()).concat(&decimal(video.published_at).as_bytes());
+  }
+  return row.concat(&"}".as_bytes());
+}
+
+pub fn page_json(page: &Page, owner: Bool) -> HttpResponse
+  intent "Serialize a bounded page and return a cursor only when another item exists"
+  requires none
+  ensures none
+  effects none
+{
+  let mut body = "{\"videos\":[".as_bytes();
+  let mut i = 0;
+  while i < page.videos.len() {
+    if i > 0 {
+      body.push(44);
+    }
+    match page.videos.get(i) {
+      Some(video) => {
+        body.extend(&video_json(&video, owner));
+      }
+      None => {
+        return failure(500, &"catalog_error");
+      }
+    }
+    i = i + 1;
+  }
+  body.extend(&"],\"next\":".as_bytes());
+  if page.has_more {
+    match page.videos.get(i - 1) {
+      Some(last) => {
+        let mut cursor = id_text(&last.id);
+        if !owner {
+          cursor = decimal(last.published_at).as_bytes().concat(&".".as_bytes()).concat(&cursor.as_bytes()).to_string_utf8().unwrap_or("");
+        }
+        body.extend(&quoted(&cursor));
+      }
+      None => {
+        return failure(500, &"catalog_error");
+      }
+    }
+  } else {
+    body.extend(&"null".as_bytes());
+  }
+  body.push(125);
+  return HttpResponse.new(200, body).with_header(&"content-type", &"application/json".as_bytes()).with_header(&"cache-control", &"no-store".as_bytes());
+}

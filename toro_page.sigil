@@ -1,0 +1,127 @@
+module toro_page
+  targets server
+  trust none
+
+use rune_http.decimal;
+
+pub fn post_page(body_limit: Int) -> HttpResponse
+  intent "Show the effective upload limit and a same-origin submission form"
+  requires none
+  ensures none
+  effects none
+{
+  let mut body = Bytes.new();
+  body.extend(&"<!doctype html>\n".as_bytes());
+  body.extend(&"<html lang=\"ja\">\n".as_bytes());
+  body.extend(&"<meta charset=\"utf-8\">\n".as_bytes());
+  body.extend(&"<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n".as_bytes());
+  body.extend(&"<title>Toro — 動画投稿</title>\n".as_bytes());
+  body.extend(&"<style>\n".as_bytes());
+  body.extend(&"  body { font: 1rem/1.6 system-ui, sans-serif; max-width: 36rem; margin: 3rem auto; padding: 0 1rem; }\n".as_bytes());
+  body.extend(&"  form { border-top: 1px solid #cbd5e1; padding: 1rem 0; }\n".as_bytes());
+  body.extend(&"  label { display: block; margin-bottom: .75rem; }\n".as_bytes());
+  body.extend(&"  input, textarea, button { font: inherit; }\n".as_bytes());
+  body.extend(&"  input:not([type=file]), textarea { box-sizing: border-box; width: 100%; }\n".as_bytes());
+  body.extend(&"  button { padding: .3rem .7rem; }\n".as_bytes());
+  body.extend(&"</style>\n".as_bytes());
+  body.extend(&"<h1>動画投稿</h1>\n".as_bytes());
+  body.extend(&"<p>入力形式は MP4（映像 H.264、音声 AAC または音声なし）。上限 <span id=\"limit\">".as_bytes());
+  body.extend(&decimal(body_limit).as_bytes());
+  body.extend(&"</span> バイト。</p>\n".as_bytes());
+  body.extend(&"<form id=\"login\" method=\"post\">\n".as_bytes());
+  body.extend(&"  <h2>ログイン</h2>\n".as_bytes());
+  body.extend(&"  <label>利用者名 <input name=\"username\" autocomplete=\"username\" required></label>\n".as_bytes());
+  body.extend(&"  <label>パスワード <input name=\"password\" type=\"password\" autocomplete=\"current-password\" required></label>\n".as_bytes());
+  body.extend(&"  <button>ログイン</button>\n".as_bytes());
+  body.extend(&"</form>\n".as_bytes());
+  body.extend(&"<form id=\"draft\" method=\"post\">\n".as_bytes());
+  body.extend(&"  <h2>下書き作成</h2>\n".as_bytes());
+  body.extend(&"  <label>題名 <input name=\"title\" maxlength=\"256\" required></label>\n".as_bytes());
+  body.extend(&"  <label>説明 <textarea name=\"description\" maxlength=\"2048\"></textarea></label>\n".as_bytes());
+  body.extend(&"  <button>下書きを作成</button>\n".as_bytes());
+  body.extend(&"</form>\n".as_bytes());
+  body.extend(&"<form id=\"upload\" method=\"post\">\n".as_bytes());
+  body.extend(&"  <h2>原本の送信</h2>\n".as_bytes());
+  body.extend(&"  <label>動画 ID <input name=\"id\" pattern=\"[0-9a-fA-F]{32}\" required></label>\n".as_bytes());
+  body.extend(&"  <label>MP4 ファイル <input name=\"media\" type=\"file\" accept=\"video/mp4,.mp4\" required></label>\n".as_bytes());
+  body.extend(&"  <button>先頭から送信</button>\n".as_bytes());
+  body.extend(&"</form>\n".as_bytes());
+  body.extend(&"<p id=\"status\" role=\"status\"></p>\n".as_bytes());
+  body.extend(&"<script src=\"/post.js\" defer></script>\n".as_bytes());
+  body.extend(&"</html>\n".as_bytes());
+  return HttpResponse.new(200, body).with_header(&"content-type", &"text/html; charset=utf-8".as_bytes()).with_header(&"cache-control", &"no-store".as_bytes()).with_header(&"content-security-policy", &"default-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'".as_bytes());
+}
+
+pub fn post_script() -> HttpResponse
+  intent "Serve the same-origin draft and upload form behavior"
+  requires none
+  ensures none
+  effects none
+{
+  let mut body = Bytes.new();
+  body.extend(&"\"use strict\";\n".as_bytes());
+  body.extend(&"\n".as_bytes());
+  body.extend(&"const statusLine = document.getElementById(\"status\");\n".as_bytes());
+  body.extend(&"const maxBytes = Number(document.getElementById(\"limit\").textContent);\n".as_bytes());
+  body.extend(&"const upload = document.getElementById(\"upload\");\n".as_bytes());
+  body.extend(&"const operations = new Map();\n".as_bytes());
+  body.extend(&"\n".as_bytes());
+  body.extend(&"async function request(path, method, body, headers) {\n".as_bytes());
+  body.extend(&"  const response = await fetch(path, { method, body, headers });\n".as_bytes());
+  body.extend(&"  if (!response.ok) throw new Error(`HTTP ${response.status}`);\n".as_bytes());
+  body.extend(&"  return response.json();\n".as_bytes());
+  body.extend(&"}\n".as_bytes());
+  body.extend(&"\n".as_bytes());
+  body.extend(&"function submit(id, perform) {\n".as_bytes());
+  body.extend(&"  const form = document.getElementById(id);\n".as_bytes());
+  body.extend(&"  const button = form.querySelector(\"button\");\n".as_bytes());
+  body.extend(&"  form.addEventListener(\"submit\", async event => {\n".as_bytes());
+  body.extend(&"    event.preventDefault();\n".as_bytes());
+  body.extend(&"    button.disabled = true;\n".as_bytes());
+  body.extend(&"    statusLine.textContent = \"\";\n".as_bytes());
+  body.extend(&"    try {\n".as_bytes());
+  body.extend(&"      statusLine.textContent = await perform(new FormData(form));\n".as_bytes());
+  body.extend(&"    } catch (error) {\n".as_bytes());
+  body.extend(&"      statusLine.textContent = `失敗しました（${error.message}）`;\n".as_bytes());
+  body.extend(&"    } finally {\n".as_bytes());
+  body.extend(&"      button.disabled = false;\n".as_bytes());
+  body.extend(&"    }\n".as_bytes());
+  body.extend(&"  });\n".as_bytes());
+  body.extend(&"}\n".as_bytes());
+  body.extend(&"\n".as_bytes());
+  body.extend(&"const json = { \"Content-Type\": \"application/json\" };\n".as_bytes());
+  body.extend(&"submit(\"login\", async data => {\n".as_bytes());
+  body.extend(&"  try {\n".as_bytes());
+  body.extend(&"    await request(\"/auth/login\", \"POST\", JSON.stringify(Object.fromEntries(data)), json);\n".as_bytes());
+  body.extend(&"    return \"ログインしました。\";\n".as_bytes());
+  body.extend(&"  } finally {\n".as_bytes());
+  body.extend(&"    document.getElementById(\"login\").elements.password.value = \"\";\n".as_bytes());
+  body.extend(&"  }\n".as_bytes());
+  body.extend(&"});\n".as_bytes());
+  body.extend(&"\n".as_bytes());
+  body.extend(&"submit(\"draft\", async data => {\n".as_bytes());
+  body.extend(&"  const draft = await request(\"/api/videos\", \"POST\", JSON.stringify(Object.fromEntries(data)), json);\n".as_bytes());
+  body.extend(&"  upload.elements.id.value = draft.id;\n".as_bytes());
+  body.extend(&"  return `下書きを作成しました（${draft.id}）`;\n".as_bytes());
+  body.extend(&"});\n".as_bytes());
+  body.extend(&"\n".as_bytes());
+  body.extend(&"submit(\"upload\", async data => {\n".as_bytes());
+  body.extend(&"  const id = data.get(\"id\").toLowerCase();\n".as_bytes());
+  body.extend(&"  const file = data.get(\"media\");\n".as_bytes());
+  body.extend(&"  if (file.size < 1 || file.size > maxBytes) throw new Error(\"ファイルサイズが上限の範囲外です\");\n".as_bytes());
+  body.extend(&"  const key = `toro-upload-operation:${id}`;\n".as_bytes());
+  body.extend(&"  let operation = operations.get(id) ?? sessionStorage.getItem(key);\n".as_bytes());
+  body.extend(&"  if (!operation) {\n".as_bytes());
+  body.extend(&"    const random = crypto.getRandomValues(new Uint8Array(16));\n".as_bytes());
+  body.extend(&"    operation = Array.from(random, byte => byte.toString(16).padStart(2, \"0\")).join(\"\");\n".as_bytes());
+  body.extend(&"    sessionStorage.setItem(key, operation);\n".as_bytes());
+  body.extend(&"  }\n".as_bytes());
+  body.extend(&"  operations.set(id, operation);\n".as_bytes());
+  body.extend(&"  await request(`/api/videos/${id}`, \"PUT\", file, {\n".as_bytes());
+  body.extend(&"    \"Content-Type\": \"video/mp4\",\n".as_bytes());
+  body.extend(&"    \"Upload-Operation\": operation\n".as_bytes());
+  body.extend(&"  });\n".as_bytes());
+  body.extend(&"  return \"原本を受け付けました。\";\n".as_bytes());
+  body.extend(&"});\n".as_bytes());
+  return HttpResponse.new(200, body).with_header(&"content-type", &"text/javascript; charset=utf-8".as_bytes()).with_header(&"cache-control", &"no-store".as_bytes());
+}

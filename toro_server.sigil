@@ -1,0 +1,537 @@
+module toro_server
+  targets server
+  trust none
+
+use contract.effective_body_limit;
+use contract.upload_limits;
+use db.database.Database;
+use db.database.checkpoint_database;
+use db.error.DbError;
+use rune_auth.user_subject;
+use rune_http.HttpService;
+use rune_http.check_csrf;
+use rune_http.default_http_config;
+use rune_http.extract_session_id;
+use rune_http.handle_auth_request;
+use rune_http.new_http_service;
+use rune_login.LoginGate;
+use rune_login.new_login_gate;
+use rune_sessions.PendingLogouts;
+use rune_sessions.new_pending_logouts;
+use rune_sessions_persistent.retry_pending_logouts;
+use rune_sessions_persistent.validate_session;
+use rune_throttle.new_throttle;
+use rune_users.UserStore;
+use rune_users.open_users;
+use stash.persistent.PersistentStore;
+use stash.persistent.open_persistent;
+use toro_catalog.metadata;
+use toro_catalog.page_json;
+use toro_catalog.params;
+use toro_catalog.parse_id;
+use toro_catalog.public_cursor;
+use toro_catalog.video_json;
+use toro_page.post_page;
+use toro_page.post_script;
+use toro_store.open;
+use toro_store.original_usage;
+use toro_store.owner_page;
+use toro_store.public_page;
+use toro_store.update_video;
+use toro_upload.Admission;
+use toro_upload.Receive;
+use toro_upload.Uploads;
+use toro_upload.admit;
+use toro_upload.commit_original;
+use toro_upload.make_draft;
+use toro_upload.move_original;
+use toro_upload.owned_video;
+use toro_upload.recover;
+use toro_upload.recover_attempt;
+use toro_upload.same_upload;
+use toro_upload.temporary;
+use toro_upload.uploads;
+use toro_wire.Message;
+use toro_wire.failure;
+use toro_wire.full_request;
+use toro_wire.monotonic_ms;
+use toro_wire.now_unix;
+use toro_wire.read_body;
+use toro_wire.read_head;
+use toro_wire.send_response;
+
+struct Service {
+  database: Database,
+  users: UserStore,
+  sessions: PersistentStore,
+  pending: PendingLogouts,
+  gate: LoginGate,
+  auth: HttpService,
+  origin: String,
+  posters: List<String>,
+  upload: Uploads,
+}
+
+fn authorized(service: &mut Service, request: &HttpRequest) -> Result<Bytes, Int>
+  intent "Accept only a current Rune session belonging to an administrator-approved poster"
+  requires none
+  ensures none
+  effects clock, fs
+{
+  let _ = one_header(&request, &"cookie").ok_or(401)?;
+  let session = extract_session_id(&request).ok_or(401)?;
+  let id = validate_session(&mut service.sessions, &mut service.users, &service.pending, &session, now_unix).ok_or(401)?;
+  let subject = user_subject(&id).ok_or(401)?.to_string_utf8().map_err(|error| 401)?;
+  let mut i = 0;
+  while i < service.posters.len() {
+    if service.posters.get(i) == Some(&subject) {
+      return Ok(id);
+    }
+    i = i + 1;
+  }
+  return Err(403);
+}
+
+fn one_header(request: &HttpRequest, header_name: &String) -> Option<Bytes>
+  intent "Read exactly one occurrence of a security-relevant header"
+  requires none
+  ensures none
+  effects none
+{
+  let headers = request.headers();
+  let mut found = None;
+  let mut i = 0;
+  while i < headers.len() {
+    match headers.get(i) {
+      Some(header) => {
+        if header.name() == header_name.clone() {
+          if found.is_some() {
+            return None;
+          }
+          found = Some(header.value());
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return found;
+}
+
+fn route_id(path: &Bytes) -> Option<Bytes>
+  intent "Decode the ID in a video-specific management path"
+  requires none
+  ensures none
+  effects none
+{
+  if path.byte_len() != 44 || path.slice(0, 12).unwrap_or(Bytes.new()) != "/api/videos/".as_bytes() {
+    return None;
+  }
+  return parse_id(&path.slice(12, 44).unwrap_or(Bytes.new()));
+}
+
+fn respond_video(status: Int, body: Bytes) -> HttpResponse
+  intent "Return workflow metadata without caching"
+  requires none
+  ensures none
+  effects none
+{
+  return HttpResponse.new(status, body).with_header(&"content-type", &"application/json".as_bytes()).with_header(&"cache-control", &"no-store".as_bytes());
+}
+
+fn create_temporary(path: &Path) -> Result<File, IoError>
+  intent "Create an exclusive, owner-only temporary file before its first payload byte"
+  requires none
+  ensures none
+  effects fs
+{
+  let file = fs.open_options().write(true).create_new(true).follow_symlinks(false).open(&path)?;
+  let _ = file.set_mode(384)?;
+  return Ok(file);
+}
+
+fn receive_file(service: &mut Service, stream: &TcpStream, message: &Message, active: &Receive) -> Result<HttpResponse, DbError>
+  intent "Finish or reclaim an admitted receive, preserving the files if DB commit is uncertain"
+  requires none
+  ensures none
+  effects clock, fs, net.server, task.spawn, task.suspend
+{
+  let mut file = None;
+  let mut deadline = monotonic_ms() + service.upload.time_ms;
+  if !active.replay {
+    deadline = active.video.receive_deadline;
+    let path = temporary(&service.upload, &active);
+    match create_temporary(&path) {
+      Ok(output) => {
+        file = Some(output);
+      }
+      Err(_) => {
+        let _ = recover_attempt(&mut service.database, &service.upload, &active.video, now_unix().unwrap_or(active.video.updated_at))?;
+        return Ok(failure(507, &"private_storage_unavailable"));
+      }
+    }
+  }
+  let content = read_body(&stream, &message, deadline, &file);
+  if content.is_err() {
+    match file {
+      Some(output) => {
+        let _ = output.close();
+      }
+      None => {}
+    }
+    if !active.replay {
+      let _ = recover_attempt(&mut service.database, &service.upload, &active.video, now_unix().unwrap_or(active.video.updated_at))?;
+    }
+    return Ok(failure(error_status(&content, 400), &"upload_incomplete"));
+  }
+  let digest = sha256(&content.unwrap_or(Bytes.new()));
+  if active.replay {
+    if !same_upload(&mut service.database, &active, &digest)? {
+      return Ok(failure(409, &"conflicting_upload"));
+    }
+    return Ok(respond_video(200, video_json(&active.video, true)));
+  }
+  let mut original = "";
+  match file {
+    Some(output) => {
+      match move_original(&service.upload, &active, output) {
+        Ok(path) => {
+          original = path;
+        }
+        Err(_) => {
+          let _ = recover_attempt(&mut service.database, &service.upload, &active.video, now_unix().unwrap_or(active.video.updated_at))?;
+          return Ok(failure(507, &"private_storage_unavailable"));
+        }
+      }
+    }
+    None => {
+      return Err(DbError.Corrupt("Missing receive file handle"));
+    }
+  }
+  let wall = now_unix().unwrap_or(active.video.updated_at);
+  if !commit_original(&mut service.database, &mut service.upload, &active, original, digest, monotonic_ms(), wall)? {
+    let _ = recover_attempt(&mut service.database, &service.upload, &active.video, wall)?;
+    return Ok(failure(408, &"upload_deadline"));
+  }
+  let confirmed = owned_video(&mut service.database, &active.video.id, &active.video.owner)?.ok_or(DbError.Corrupt("Missing confirmed video"))?;
+  return Ok(respond_video(200, video_json(&confirmed, true)));
+}
+
+fn upload_request(service: &mut Service, stream: &TcpStream, message: &Message, id: &Bytes) -> Result<HttpResponse, DbError>
+  intent "Validate the authenticated origin, ownership and budgets before reading MP4 bytes"
+  requires none
+  ensures none
+  effects clock, fs, net.server, random, task.spawn, task.suspend
+{
+  let actor = authorized(&mut service, &message.request);
+  if actor.is_err() {
+    return Ok(failure(error_status(&actor, 401), &"posting_denied"));
+  }
+  if one_header(&message.request, &"origin") != Some(service.origin.as_bytes()) {
+    return Ok(failure(403, &"origin_denied"));
+  }
+  if one_header(&message.request, &"content-type") != Some("video/mp4".as_bytes()) {
+    return Ok(failure(415, &"expected_mp4"));
+  }
+  if message.size == 0 {
+    return Ok(failure(400, &"empty_upload"));
+  }
+  let operation = parse_id(&one_header(&message.request, &"upload-operation").unwrap_or(Bytes.new()));
+  if operation.is_none() {
+    return Ok(failure(400, &"invalid_operation"));
+  }
+  let now = monotonic_ms();
+  let wall = now_unix().ok_or(DbError.Io("Wall clock unavailable"))?;
+  let owner = actor.unwrap_or(Bytes.new());
+  return match admit(&mut service.database, &service.upload, &id, &owner, operation.unwrap_or(Bytes.new()), message.size, now, wall)? {
+    Admission.Accepted(active) => receive_file(&mut service, &stream, &message, &active),
+    Admission.Missing => Ok(failure(404, &"video_not_found")),
+    Admission.Conflict => Ok(failure(409, &"conflicting_upload")),
+    Admission.TooLarge => Ok(failure(413, &"payload_too_large")),
+    Admission.NoSpace => Ok(failure(507, &"disk_limit")),
+  };
+}
+
+fn catalog(service: &mut Service, request: &HttpRequest, management: Bool) -> Result<HttpResponse, DbError>
+  intent "Apply checked filters and cursors to the appropriate sigil-db catalog index"
+  requires none
+  ensures none
+  effects clock, fs
+{
+  let parsed = params(&request.query());
+  if parsed.is_none() {
+    return Ok(failure(400, &"invalid_query"));
+  }
+  let criteria = parsed.ok_or(DbError.Corrupt("Missing catalog parameters"))?;
+  if management {
+    let actor = authorized(&mut service, &request);
+    if actor.is_err() {
+      return Ok(failure(error_status(&actor, 401), &"posting_denied"));
+    }
+    let before = parse_id(&criteria.after.clone().unwrap_or("").as_bytes());
+    if criteria.title.is_some() || (criteria.after.is_some() && before.is_none()) {
+      return Ok(failure(400, &"invalid_query"));
+    }
+    let page = owner_page(&mut service.database, &actor.unwrap_or(Bytes.new()), &before, criteria.limit)?;
+    return Ok(page_json(&page, true));
+  }
+  let before = public_cursor(&criteria.after.clone().unwrap_or(""));
+  if criteria.after.is_some() && before.is_none() {
+    return Ok(failure(400, &"invalid_cursor"));
+  }
+  let page = public_page(&mut service.database, &criteria.title, &before, criteria.limit)?;
+  return Ok(page_json(&page, false));
+}
+
+fn change_metadata(service: &mut Service, request: &HttpRequest, id: &Option<Bytes>) -> Result<HttpResponse, DbError>
+  intent "Create or edit bounded video metadata under the owner's Rune session"
+  requires none
+  ensures none
+  effects clock, fs, random
+{
+  let actor = authorized(&mut service, &request);
+  if actor.is_err() {
+    return Ok(failure(error_status(&actor, 401), &"posting_denied"));
+  }
+  if one_header(&request, &"origin") != Some(service.origin.as_bytes()) {
+    return Ok(failure(403, &"origin_denied"));
+  }
+  match check_csrf(&request, &service.origin) {
+    Err(response) => {
+      return Ok(response);
+    }
+    Ok(_) => {}
+  }
+  let info = metadata(&request.body());
+  if info.is_none() {
+    return Ok(failure(400, &"invalid_metadata"));
+  }
+  let fields = info.ok_or(DbError.Corrupt("Missing metadata"))?;
+  let actor_id = actor.unwrap_or(Bytes.new());
+  let now = now_unix().ok_or(DbError.Io("Wall clock unavailable"))?;
+  match id {
+    Some(video_id) => {
+      let record = owned_video(&mut service.database, &video_id, &actor_id)?;
+      if record.is_none() {
+        return Ok(failure(404, &"video_not_found"));
+      }
+      let mut video = record.ok_or(DbError.Corrupt("Missing edit record"))?;
+      video.title = fields.title;
+      video.description = fields.description;
+      video.updated_at = now;
+      let _ = update_video(&mut service.database, &video)?;
+      return Ok(respond_video(200, video_json(&video, true)));
+    }
+    None => {
+      let video = make_draft(&mut service.database, &actor_id, fields.title, fields.description, now)?;
+      return Ok(respond_video(201, video_json(&video, true)));
+    }
+  }
+}
+
+fn body_request(stream: &TcpStream, message: &Message) -> Result<HttpRequest, Int>
+  intent "Apply the smaller metadata and authentication body budget"
+  requires none
+  ensures none
+  effects clock, fs, net.server, task.spawn, task.suspend
+{
+  if message.size > 4096 {
+    return Err(413);
+  }
+  let body = read_body(&stream, &message, monotonic_ms() + 5000, &None)?;
+  return full_request(&message, &body);
+}
+
+fn dispatch(service: &mut Service, stream: &TcpStream, message: &Message) -> Result<HttpResponse, DbError>
+  intent "Route one request, keeping connection and body buffering within a single service slot"
+  requires none
+  ensures none
+  effects clock, fs, net.server, random, task.spawn, task.suspend
+{
+  let path = message.request.path();
+  let method = message.request.method();
+  let id = route_id(&path);
+  if method == "PUT" && id.is_some() {
+    return upload_request(&mut service, &stream, &message, &id.unwrap_or(Bytes.new()));
+  }
+  if method == "GET" && message.size == 0 {
+    if path == "/api/catalog".as_bytes() {
+      return catalog(&mut service, &message.request, false);
+    }
+    if path == "/api/videos".as_bytes() {
+      return catalog(&mut service, &message.request, true);
+    }
+    if path == "/post".as_bytes() {
+      return Ok(post_page(service.upload.body_limit));
+    }
+    if path == "/post.js".as_bytes() {
+      return Ok(post_script());
+    }
+  }
+  if path.slice(0, 6).unwrap_or(Bytes.new()) == "/auth/".as_bytes() {
+    match body_request(&stream, &message) {
+      Ok(request) => {
+        let (peer, peer_port) = stream.peer_addr().unwrap_or(("unknown", 0));
+        return Ok(handle_auth_request(&mut service.auth, &mut service.users, &mut service.gate, &mut service.sessions, &mut service.pending, &request, &peer, now_unix));
+      }
+      Err(status) => {
+        return Ok(failure(status, &"invalid_request"));
+      }
+    }
+  }
+  if (method == "POST" && path == "/api/videos".as_bytes()) || (method == "PATCH" && id.is_some()) {
+    return match body_request(&stream, &message) {
+      Ok(request) => change_metadata(&mut service, &request, &id),
+      Err(status) => Ok(failure(status, &"invalid_request")),
+    };
+  }
+  return Ok(failure(404, &"not_found"));
+}
+
+fn checkpoint_if_needed(database: &mut Database) -> Result<Bool, DbError>
+  intent "Keep WAL headroom for the next transaction"
+  requires none
+  ensures none
+  effects fs
+{
+  if database.wal_bytes_len >= 8388608 {
+    return checkpoint_database(&mut database);
+  }
+  return Ok(false);
+}
+
+fn serve(listener: &TcpListener, service: &mut Service) -> Result<Bool, DbError>
+  intent "Reconcile on idle ticks and between requests, serving at most one buffered connection"
+  requires none
+  ensures none
+  effects clock, fs, net.server, random, task.spawn, task.suspend
+{
+  let mut parser_limit = service.upload.body_limit;
+  if parser_limit < 4096 {
+    parser_limit = 4096;
+  }
+  while true {
+    let now = now_unix().ok_or(DbError.Io("Wall clock unavailable"))?;
+    let _ = recover(&mut service.database, &service.upload, monotonic_ms(), now)?;
+    let _ = retry_pending_logouts(&mut service.sessions, &mut service.pending);
+    let _ = checkpoint_if_needed(&mut service.database)?;
+    let _ = checkpoint_if_needed(&mut service.users.database)?;
+    let _ = checkpoint_if_needed(&mut service.sessions.database)?;
+    match task.timeout(1000, || listener.accept()) {
+      Some(Ok(stream)) => {
+        let response = match read_head(&stream, parser_limit) {
+          Ok(message) => dispatch(&mut service, &stream, &message),
+          Err(status) => Ok(failure(status, &"invalid_request")),
+        }?;
+        send_response(&stream, &response);
+      }
+      Some(Err(_)) => {
+        return Err(DbError.Io("Could not accept connection"));
+      }
+      None => {}
+    }
+  }
+  return Ok(true);
+}
+
+fn settings_posters(text: &String) -> Result<List<String>, String>
+  intent "Parse the administrator's newline-separated immutable Rune subjects"
+  requires none
+  ensures none
+  effects none
+{
+  let lines = text.lines();
+  let mut posters = List.new();
+  let mut i = 0;
+  while i < lines.len() {
+    let subject = match lines.get(i) {
+      Some(line) => line.trim(),
+      None => "",
+    };
+    if subject != "" {
+      let bytes = subject.as_bytes();
+      let id = parse_id(&bytes.slice(1, bytes.byte_len()).unwrap_or(Bytes.new())).ok_or("Invalid TORO_POSTERS subject")?;
+      let canonical = user_subject(&id).ok_or("Invalid TORO_POSTERS subject")?.to_string_utf8().unwrap_or("");
+      if canonical != subject {
+        return Err("Invalid TORO_POSTERS subject");
+      }
+      posters.push(subject);
+    }
+    i = i + 1;
+  }
+  return Ok(posters);
+}
+
+fn run() -> Result<Bool, String>
+  intent "Open real dependencies, reconcile persisted attempts, then start the local HTTP service"
+  requires none
+  ensures none
+  effects clock, console, env, fs, net.server, random, task.spawn, task.suspend
+{
+  let data = env.get(&"TORO_DATA").unwrap_or("");
+  let origin = env.get(&"TORO_ORIGIN").unwrap_or("");
+  let port = env.get(&"TORO_PORT").unwrap_or("3000").parse_int().unwrap_or(-1);
+  let app_bytes = env.get(&"TORO_APP_BYTES").unwrap_or("1048576").parse_int().unwrap_or(-1);
+  let ingress = env.get(&"TORO_INGRESS_BYTES").unwrap_or("1048576").parse_int().unwrap_or(-1);
+  let time_ms = env.get(&"TORO_UPLOAD_MS").unwrap_or("30000").parse_int().unwrap_or(-1);
+  let disk_bytes = env.get(&"TORO_DISK_BYTES").unwrap_or("67108864").parse_int().unwrap_or(-1);
+  if data == "" || origin == "" || port < 0 || port > 65535 || app_bytes < 1 || app_bytes > 67108864 || ingress < 1 || time_ms < 1 || time_ms > 600000 || disk_bytes < 1 {
+    return Err("Invalid Toro settings");
+  }
+  let posters = settings_posters(&env.get(&"TORO_POSTERS").unwrap_or(""))?;
+  let root = Path.new(&data);
+  let media = root.join(&"private");
+  let _ = fs.create_dir_all(&media).map_err(|error| "Could not create private area")?;
+  let metadata_dir = root.join(&"metadata").as_bytes().to_string_utf8().unwrap_or("");
+  let users_dir = root.join(&"users").as_bytes().to_string_utf8().unwrap_or("");
+  let sessions_dir = root.join(&"sessions").as_bytes().to_string_utf8().unwrap_or("");
+  let mut database = open(metadata_dir).map_err(|error| "Could not open metadata store")?;
+  let users = open_users(users_dir, 100000).map_err(|error| "Could not open Rune users")?;
+  let gate = new_login_gate(&users, new_throttle()).map_err(|error| "Could not initialize Rune login")?;
+  let session_db_id = sha256(&"toro/rune-sessions/v1".as_bytes()).slice(0, 16).unwrap_or(Bytes.new());
+  let sessions = open_persistent(sessions_dir, session_db_id, true).map_err(|error| "Could not open Rune sessions")?;
+  let mut ingress_limits = List.new();
+  ingress_limits.push(ingress);
+  let limits = upload_limits(app_bytes, ingress_limits, time_ms, 1, disk_bytes);
+  let used = original_usage(&mut database).map_err(|error| "Could not read original usage")?;
+  let upload = uploads(media, effective_body_limit(&limits), time_ms, disk_bytes, used);
+  let wall = now_unix().ok_or("Wall clock unavailable")?;
+  let _ = recover(&mut database, &upload, 9223372036854775807, wall).map_err(|error| "Could not reconcile receives")?;
+  let mut auth_config = default_http_config(origin.clone(), List.new());
+  auth_config.trusted_proxies = List.new();
+  let mut service = Service { database: database, users: users, sessions: sessions, pending: new_pending_logouts(), gate: gate, auth: new_http_service(auth_config), origin: origin, posters: posters, upload: upload };
+  let listener = net.listen(&"127.0.0.1", port, 64).map_err(|error| "Could not listen")?;
+  console.log(&listener.local_port());
+  return serve(&listener, &mut service).map_err(|error| "Toro service stopped");
+}
+
+pub fn main() -> Int
+  intent "Run Toro and report startup or storage failure without exposing request data"
+  requires none
+  ensures none
+  effects clock, console, env, fs, net.server, process, random, task.spawn, task.suspend
+{
+  match run() {
+    Ok(_) => {
+      process.exit(0);
+      return 0;
+    }
+    Err(message) => {
+      console.log(&message);
+    }
+  }
+  process.exit(1);
+  return 1;
+}
+
+fn error_status<T>(answer: &Result<T, Int>, fallback: Int) -> Int
+  intent "Read an HTTP failure status without taking ownership of the success value"
+  requires none
+  ensures none
+  effects none
+{
+  return match answer {
+    Err(status) => status,
+    Ok(_) => fallback,
+  };
+}

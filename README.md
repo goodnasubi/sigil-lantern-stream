@@ -20,7 +20,7 @@ YouTube のような動画配信プラットフォームを提供する、Sigil 
 
 ## 状態
 
-計画・リポジトリ作成済み（2026-11-23 に採用決定）。実装はこれからで、着手時は ADR 起草の段から始める。依存する部品（sigix、summon-functions、herald-queue、rune-auth 等）の実装が前提になるため、着手時期は実装順の再考で決める。
+ADR 0080 決定 9 の第1段「契約と状態機械」は完了済み。第2段では、sigil-db と rune-auth に接続して、投稿とカタログを確認する。
 
 ## 第1段の契約試験
 
@@ -33,3 +33,56 @@ SIGIL=/path/to/sigil ./tests/stage1.sh
 ```
 
 同じ Sigil の試験を評価器とネイティブ実行で走らせ、どちらも期待出力と完全一致すると成功する。
+
+## 第2段の投稿とカタログ
+
+Linux で第1段と同じ Sigil 固定版を使う。ビルドは sigil-db
+[`9483e36f`](https://github.com/goodnasubi/sigil-db/tree/9483e36f08c35bfc62b3beeb008a531887506037)、
+rune-auth
+[`1aa36a7b`](https://github.com/goodnasubi/sigil-rune-auth/tree/1aa36a7b571dd6ef1c211edb9514d6398c7d593d)、
+セッション保存用の stash-kv
+[`86018522`](https://github.com/goodnasubi/sigil-stash-kv/tree/860185225ca88beea5a1d45e6ebde94cc4c4162d)
+を固定する。
+
+```sh
+SIGIL=/path/to/sigil ./scripts/build-stage2.sh ./build
+SIGIL=/path/to/sigil ./tests/stage2.sh
+```
+
+管理者は Toro を停止した状態で `build/rune-cli register --dir="$TORO_DATA/users" --user=alice` を実行する。
+登録時のパスワードは `RUNE_AUTH_PASSWORD` 環境変数で渡す。コマンドが返す
+`u` と 32 桁の小文字 hex からなる主体を `TORO_POSTERS` に改行区切りで設定する。
+
+| 設定 | 意味 |
+| --- | --- |
+| `TORO_DATA` | 必須。公開ルート外に作る運用者専用ディレクトリ。モードは `0700` |
+| `TORO_ORIGIN` | 必須。同一オリジンの HTTPS URL。末尾にスラッシュを付けない |
+| `TORO_PORT` | ループバックの待受ポート。既定 3000 |
+| `TORO_APP_BYTES` | アプリの原本上限。既定 1 MiB |
+| `TORO_INGRESS_BYTES` | 入口全区間を通せる実効上限の最小値。既定 1 MiB（WAF の初期値） |
+| `TORO_UPLOAD_MS` | 受信の単調時計による期限。既定 30,000 ms |
+| `TORO_DISK_BYTES` | private 領域で原本と受信データに使用できるバイト数。既定 64 MiB |
+| `TORO_POSTERS` | 管理者が投稿を許可した Rune 主体。空なら投稿不可 |
+
+`build/toro` を起動すると待受ポートを出力する。ブラウザでは HTTPS の同一オリジンから
+`/post` にアクセスする。投稿画面はアプリと入口の上限の小さい方を表示する。
+Toro は同時に 1 接続を処理し、HTTP の先読みと原本のダイジェスト計算用バッファもこの枠に含める。
+TCP 待受へ直接接続する場合は、Rune の応答から取得した Cookie をクライアントで扱う。
+
+| API | 挙動 |
+| --- | --- |
+| `POST /auth/login`, `POST /auth/logout`, `GET /auth/session` | Rune の同一オリジン Cookie セッション |
+| `POST /api/videos`, `PATCH /api/videos/{id}` | `application/json` の `title` と任意の `description`。編集は所有者のみ |
+| `PUT /api/videos/{id}` | `video/mp4`、`Content-Length`、32 桁 hex の `Upload-Operation` を指定。再送時は同じ ID と操作 ID で先頭から送る |
+| `GET /api/catalog` | 匿名一覧。任意の `q` は正規化題名の完全一致検索 |
+| `GET /api/videos` | 認証済み投稿者の管理一覧 |
+
+一覧は既定 20 件、最大 50 件。応答の `next` があるときは次のリクエストの
+`before` に渡す。公開カーソルには公開時刻と動画 ID を含める。題名・検索語は
+256 UTF-8 バイトまでで、ASCII の大文字と空白を正規化し、その他の文字はそのまま比較する。
+削除済み動画は両方の一覧から除く。
+
+原本は `TORO_DATA/private` に置く。動画の受信試行を先に永続化し、ファイルの同期・移動後に、
+原本参照・ダイジェスト・入力世代・投入待ちを動画と同じトランザクションで確定する。
+再起動時と定期走査では、DB が指す現行試行の一時ファイルと未確定原本を回収する。
+形式・長さ・解像度の検証と実変換は第3段、HLS は第4段、入口を含む通しの配備は第5段で扱う。

@@ -1,0 +1,167 @@
+module stage2_fixture
+  targets server
+  trust none
+
+use contract.Processing;
+use contract.Publication;
+use db.database.Database;
+use db.database.close_database;
+use db.error.DbError;
+use toro_catalog.parse_id;
+use toro_store.Video;
+use toro_store.get_video;
+use toro_store.insert_video;
+use toro_store.new_draft;
+use toro_store.open;
+use toro_upload.Admission;
+use toro_upload.Uploads;
+use toro_upload.admit;
+use toro_upload.move_original;
+use toro_upload.recover;
+use toro_upload.recover_attempt;
+use toro_upload.temporary;
+use toro_upload.uploads;
+
+fn id(number: Int) -> Bytes
+  intent "Use known opaque IDs to test tied timestamps and exact page boundaries"
+  requires none
+  ensures none
+  effects none
+{
+  let mut bytes = Bytes.new();
+  let mut i = 0;
+  while i < 15 {
+    bytes.push(0);
+    i = i + 1;
+  }
+  bytes.push(number);
+  return bytes;
+}
+
+fn fixture(database: &mut Database, owner: &Bytes, number: Int, title: String, publication: Publication, published_at: Int) -> Result<Video, DbError>
+  intent "Seed a known catalog publication without a production publication endpoint"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut video = new_draft(id(number), owner.clone(), title, "", 1);
+  video.publication = publication;
+  video.published_at = published_at;
+  if video.publication == Publication.Published {
+    video.processing = Processing.Ready;
+    video.published_generation = 1;
+  }
+  if video.publication == Publication.Deleted {
+    // Stage 1 allows the old processing value to remain after deletion.
+    video.processing = Processing.Receiving;
+  }
+  let _ = insert_video(&mut database, &video)?;
+  return Ok(video);
+}
+
+fn leave_receive(database: &mut Database, config: &Uploads, video: &Video, moved: Bool) -> Result<Video, DbError>
+  intent "Persist a receive and leave its temporary file or its uncommitted original"
+  requires none
+  ensures none
+  effects fs, random
+{
+  match admit(&mut database, &config, &video.id, &video.owner, id(90), 3, 500, 1)? {
+    Admission.Accepted(active) => {
+      let mut file = fs.open_options().write(true).create_new(true).open(&temporary(&config, &active)).map_err(|error| DbError.Io("Fixture create failed"))?;
+      let _ = file.write_all(&"abc".as_bytes()).map_err(|error| DbError.Io("Fixture write failed"))?;
+      if moved {
+        let _ = move_original(&config, &active, file)?;
+      } else {
+        let _ = file.close();
+      }
+      return Ok(active.video);
+    }
+    _ => {
+      return Err(DbError.Corrupt("Fixture was not admitted"));
+    }
+  }
+}
+
+fn check_expiry(database: &mut Database, config: &Uploads, video: &Video) -> Result<Bool, DbError>
+  intent "Check exact expiry and that stale attempt cleanup leaves a replacement intact"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let first = leave_receive(&mut database, &config, &video, false)?;
+  let _ = recover(&mut database, &config, 599, 2)?;
+  let before = get_video(&mut database, &video.id)?.ok_or(DbError.Corrupt("Missing fixture"))?;
+  if before.attempt != first.attempt {
+    return Err(DbError.Corrupt("Recovered before the deadline"));
+  }
+  let _ = recover(&mut database, &config, 600, 2)?;
+  let expired = get_video(&mut database, &video.id)?.ok_or(DbError.Corrupt("Missing fixture"))?;
+  if expired.processing != Processing.Draft {
+    return Err(DbError.Corrupt("Did not return expired receive to draft"));
+  }
+  let second = leave_receive(&mut database, &config, &expired, false)?;
+  if recover_attempt(&mut database, &config, &first, 2)? {
+    return Err(DbError.Corrupt("Stale attempt affected the replacement"));
+  }
+  let _ = recover_attempt(&mut database, &config, &second, 2)?;
+  return Ok(true);
+}
+
+fn seed() -> Result<Bool, DbError>
+  intent "Seed mixed catalog states plus the two receive restart windows"
+  requires none
+  ensures none
+  effects env, fs, random
+{
+  let root = env.get(&"TORO_DATA").unwrap_or("");
+  let alice = parse_id(&env.get(&"TORO_FIXTURE_OWNER").unwrap_or("").as_bytes()).ok_or(DbError.Corrupt("Missing fixture owner"))?;
+  let bob = parse_id(&env.get(&"TORO_FIXTURE_OTHER").unwrap_or("").as_bytes()).ok_or(DbError.Corrupt("Missing other fixture owner"))?;
+  let metadata_dir = root.as_bytes().concat(&"/metadata".as_bytes()).to_string_utf8().unwrap_or("");
+  let mut database = open(metadata_dir)?;
+  let private = Path.new(&root).join(&"private");
+  let _ = fs.create_dir_all(&private).map_err(|error| DbError.Io("Fixture root failed"))?;
+  let config = uploads(private, 64, 100, 96, 0);
+  let _ = fixture(&mut database, &alice, 1, "Sample", Publication.Published, 100)?;
+  let _ = fixture(&mut database, &bob, 2, " SAMPLE ", Publication.Published, 100)?;
+  let _ = fixture(&mut database, &bob, 3, "Sample reel", Publication.Published, 101)?;
+  let _ = fixture(&mut database, &alice, 4, "Sample", Publication.Published, 99)?;
+  let _ = fixture(&mut database, &alice, 5, "Sample", Publication.Deleted, 102)?;
+  let _ = fixture(&mut database, &alice, 6, "Sample", Publication.Publishing, 102)?;
+  let _ = fixture(&mut database, &bob, 7, "Sample", Publication.Unpublishing, 102)?;
+  let temp = fixture(&mut database, &alice, 8, "Interrupted", Publication.Unpublished, 0)?;
+  let moved = fixture(&mut database, &alice, 9, "Renamed", Publication.Unpublished, 0)?;
+  let expiry = fixture(&mut database, &alice, 10, "Expired", Publication.Unpublished, 0)?;
+  let _ = check_expiry(&mut database, &config, &expiry)?;
+  let _ = leave_receive(&mut database, &config, &temp, false)?;
+  let _ = leave_receive(&mut database, &config, &moved, true)?;
+  return close_database(database);
+}
+
+pub fn main() -> Int
+  intent "Fail the test when durable fixture setup or attempt checks fail"
+  requires none
+  ensures none
+  effects console, env, fs, process, random
+{
+  match seed() {
+    Ok(_) => {
+      process.exit(0);
+      return 0;
+    }
+    Err(error) => {
+      match error {
+        DbError.Corrupt(message) => {
+          console.log(&message);
+        }
+        DbError.Io(message) => {
+          console.log(&message);
+        }
+        _ => {
+          console.log(&"Fixture database operation failed");
+        }
+      }
+    }
+  }
+  process.exit(1);
+  return 1;
+}
