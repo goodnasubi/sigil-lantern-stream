@@ -204,36 +204,33 @@ def run_delivery(toro, herald, container, originals, attempts):
         name = lease.token.hex()
         attempt = attempts / name
         attempt.mkdir(mode=0o700)
+        keep_attempt = False
         try:
-            length = container.convert(originals / original.decode("ascii"), attempt,
-                                       end - ACK_RESERVE, name)
-            if length:
-                sync_dir(attempt)
-                sync_dir(attempts)
-            else:
-                shutil.rmtree(attempt)
-        except (OSError, Retry, subprocess.SubprocessError, ValueError):
-            shutil.rmtree(attempt, ignore_errors=True)
-            # The lease is settled below, or expires if settlement itself is lost.
-            remaining = end - time.monotonic()
-            if remaining > 0:
-                herald.settle(lease, delay=2 ** min(lease.delivery + 1, 5),
-                              timeout=min(2, remaining))
-            return True
-        # Refuse to submit a result on a connection lost during a Herald restart.
-        try:
+            try:
+                length = container.convert(originals / original.decode("ascii"), attempt,
+                                           end - ACK_RESERVE, name)
+                if length:
+                    sync_dir(attempt)
+                    sync_dir(attempts)
+            except (OSError, Retry, subprocess.SubprocessError, ValueError):
+                # The lease is settled below, or expires if settlement itself is lost.
+                remaining = end - time.monotonic()
+                if remaining > 0:
+                    herald.settle(lease, delay=2 ** min(lease.delivery + 1, 5),
+                                  timeout=min(2, remaining))
+                return True
+            # Refuse to submit a result on a connection lost during a Herald restart.
             herald.ping()
-        except (QueueError, OSError):
-            shutil.rmtree(attempt, ignore_errors=True)
-            raise
-        if time.monotonic() >= end - ACK_RESERVE:
-            shutil.rmtree(attempt, ignore_errors=True)
-            return True
-        # Keep any durable artifact if Toro's response is lost. Redelivery consults
-        # the DB before transforming again.
-        status, _ = toro.call("finish", claim + struct.pack("!Q", length) + lease.envelope)
-        if status in (409, 410):
-            shutil.rmtree(attempt, ignore_errors=True)
+            if time.monotonic() >= end - ACK_RESERVE:
+                return True
+            # Keep any durable artifact if Toro's response is lost. Redelivery consults
+            # the DB before transforming again.
+            keep_attempt = bool(length)
+            status, _ = toro.call("finish", claim + struct.pack("!Q", length) + lease.envelope)
+            keep_attempt = bool(length) and status == 200
+        finally:
+            if not keep_attempt:
+                shutil.rmtree(attempt, ignore_errors=True)
     remaining = end - time.monotonic()
     if remaining > 0:
         if status in (200, 204, 410):

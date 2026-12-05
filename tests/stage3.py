@@ -169,6 +169,7 @@ def test_pipeline(build, base, env, selector, operator, files, converter):
         assert owner_rows(port, cookie)[video]["processing"] == "ready"
         assert attempt in set(attempts.iterdir())
 
+        before_failures = set(attempts.iterdir())
         for name in ("format", "codec", "duration", "resolution", "decode"):
             video = draft(port, cookie, name)["id"]
             upload(port, video, files[name], cookie)
@@ -176,6 +177,7 @@ def test_pipeline(build, base, env, selector, operator, files, converter):
             assert convert_delivery(selector, herald, converter, originals, attempts)
             assert owner_rows(port, cookie)[video]["processing"] == "failed"
             assert stats(herald) == (0, 0, 0, 0)
+        assert set(attempts.iterdir()) == before_failures
 
         video = draft(port, cookie, "Lease expiry")["id"]
         upload(port, video, files["valid"], cookie)
@@ -275,6 +277,28 @@ def test_attempt_cleanup(base):
         assert run_delivery(toro, herald, Mock(convert=convert), originals, attempts)
     toro.call.assert_called_once()
     assert not (attempts / herald.dequeue.return_value.token.hex()).exists()
+
+    for index, expected in enumerate((200, 409, 410, "finish response lost"), start=3):
+        permanent_lease = Lease(index, 0, bytes.fromhex(f"{index:032x}"), envelope)
+        permanent_attempt = attempts / permanent_lease.token.hex()
+        toro = Mock()
+        herald = Mock()
+        herald.dequeue.return_value = permanent_lease
+        finish = TimeoutError(expected) if expected == "finish response lost" else (expected, b"")
+        toro.call.side_effect = [(200, b""), finish]
+        try:
+            assert run_delivery(toro, herald, Mock(convert=lambda *_: 0), originals, attempts)
+        except TimeoutError as error:
+            assert str(error) == expected
+        else:
+            assert expected in (200, 409, 410)
+            herald.settle.assert_called_once()
+            if expected in (200, 410):
+                assert "delay" not in herald.settle.call_args.kwargs
+            else:
+                assert herald.settle.call_args.kwargs.get("delay") == 2
+        assert not permanent_attempt.exists()
+    assert set(attempts.iterdir()) == {attempt}
 
 
 def test_duration_boundary():
