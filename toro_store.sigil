@@ -343,7 +343,7 @@ fn ensure_schema(database: &Database, tx: &mut Tx) -> Result<Bool, DbError>
   effects fs
 {
   if rel_table_exists(&database, &mut tx, &"videos")? {
-    return Ok(false);
+    return ensure_conversion_history(&database, &mut tx);
   }
   let _ = rel_create_table(&database, &mut tx, &"videos", &videos_columns(), &"id")?;
   let _ = rel_create_table(&database, &mut tx, &"inputs", &inputs_columns(), &"id")?;
@@ -351,7 +351,21 @@ fn ensure_schema(database: &Database, tx: &mut Tx) -> Result<Bool, DbError>
   let _ = rel_create_index(&database, &mut tx, &"video_search", &"videos", &"search_key", false)?;
   let _ = rel_create_index(&database, &mut tx, &"video_owner", &"videos", &"owner_key", false)?;
   let _ = rel_create_index(&database, &mut tx, &"video_receive", &"videos", &"receive_deadline", false)?;
-  return Ok(true);
+  return ensure_conversion_history(&database, &mut tx);
+}
+
+fn ensure_conversion_history(database: &Database, tx: &mut Tx) -> Result<Bool, DbError>
+  intent "Install a durable archive for superseded conversion generations"
+  requires none
+  ensures none
+  effects fs
+{
+  if rel_table_exists(&database, &mut tx, &"conversion_history")? {
+    return Ok(false);
+  }
+  let mut columns = inputs_columns();
+  columns.push(column("generation_key", tag_bytes()));
+  return rel_create_table(&database, &mut tx, &"conversion_history", &columns, &"generation_key");
 }
 
 pub fn open(dir: String) -> Result<Database, DbError>
@@ -626,13 +640,13 @@ pub fn new_draft(id: Bytes, owner: Bytes, title: String, description: String, no
   return Video { id: id, owner: owner, title: title, description: description, publication: Publication.Unpublished, published_generation: 0, created_at: now, updated_at: now, published_at: 0, processing: Processing.Draft, attempt: Bytes.new(), receive_deadline: 0 };
 }
 
-pub fn queued_input(id: Bytes, operation: Bytes, original: String, size: Int, digest: Bytes) -> Input
+pub fn queued_input(id: Bytes, operation: Bytes, original: String, size: Int, digest: Bytes, deadline: Int) -> Input
   intent "Build a first-generation input with durable dispatch intent"
   requires none
   ensures none
   effects none
 {
-  return Input { id: id, operation: operation, generation: 1, original_ref: original, size: size, digest: digest, profile: 1, dispatch_pending: true, work_deadline: 0, artifact_ref: "", verified_length: 0, processing: Processing.Queued, failure: "" };
+  return Input { id: id, operation: operation, generation: 1, original_ref: original, size: size, digest: digest, profile: 1, dispatch_pending: true, work_deadline: deadline, artifact_ref: "", verified_length: 0, processing: Processing.Queued, failure: "" };
 }
 
 pub fn cursor(time: Int, id: Bytes) -> Cursor
@@ -706,4 +720,66 @@ fn decode_processing(code: Int) -> Result<Processing, DbError>
     5 => Ok(Processing.Failed),
     _ => Err(DbError.Corrupt("Invalid processing code")),
   };
+}
+
+pub fn input_batch(database: &mut Database, after: &Bytes) -> Result<List<Input>, DbError>
+  intent "Scan bounded batches after an exclusive input cursor"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut tx = begin_tx(&mut database)?;
+  let answer = rel_scan(&database, &mut tx, &"inputs", &Some(Value.BytesVal(after.clone())), &None, &ScanOrder.Asc, 65);
+  let _ = tx_rollback(&mut tx, &mut database);
+  let rows = answer?;
+  let mut inputs = List.new();
+  let mut i = 0;
+  while i < rows.len() && inputs.len() < 64 {
+    let input = decode_input(&batch_row(&rows, i)?)?;
+    if input.id != after.clone() {
+      inputs.push(input);
+    }
+    i = i + 1;
+  }
+  return Ok(inputs);
+}
+
+fn replace_work(database: &Database, tx: &mut Tx, video: &Video, input: &Input, expected: &Input, attempt: &Bytes) -> Result<Bool, DbError>
+  intent "Compare recorded generation and attempt before replacing conversion state"
+  requires none
+  ensures none
+  effects fs
+{
+  let key = Value.BytesVal(input.id.clone());
+  let current = rel_get(&database, &mut tx, &"inputs", &key)?.ok_or(DbError.Corrupt("Missing conversion input"))?;
+  let record = rel_get(&database, &mut tx, &"videos", &key)?.ok_or(DbError.Corrupt("Missing conversion video"))?;
+  let stored = decode_input(&current)?;
+  let current_video = decode_video(&record)?;
+  if stored.generation != expected.generation || stored.processing != expected.processing || stored.work_deadline != expected.work_deadline || stored.dispatch_pending != expected.dispatch_pending || current_video.attempt != attempt.clone() || current_video.publication == Publication.Deleted {
+    return Ok(false);
+  }
+  if input.generation != stored.generation {
+    let mut archive = encode_input(&stored);
+    let mut archive_key = stored.id.clone();
+    archive_key.push_u64_be(stored.generation);
+    archive.push(Value.BytesVal(archive_key));
+    if !rel_insert(&database, &mut tx, &"conversion_history", &archive)? {
+      return Err(DbError.Corrupt("Duplicate archived conversion generation"));
+    }
+  }
+  if !rel_replace(&database, &mut tx, &"inputs", &encode_input(&input))? {
+    return Err(DbError.Corrupt("Could not replace conversion input"));
+  }
+  return rel_replace(&database, &mut tx, &"videos", &encode_video(&video));
+}
+
+pub fn save_work(database: &mut Database, video: &Video, input: &Input, expected: &Input, attempt: &Bytes) -> Result<Bool, DbError>
+  intent "Commit conversion progress and video metadata together"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut tx = begin_tx(&mut database)?;
+  let answer = replace_work(&database, &mut tx, &video, &input, &expected, &attempt);
+  return finish_write(&mut database, &mut tx, answer);
 }

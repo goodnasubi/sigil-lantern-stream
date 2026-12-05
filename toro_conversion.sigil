@@ -1,0 +1,263 @@
+module toro_conversion
+  targets server
+  trust none
+
+use contract.Processing;
+use contract.Publication;
+use db.database.Database;
+use db.error.DbError;
+use rune_auth.hex;
+use toro_store.Input;
+use toro_store.get_input;
+use toro_store.get_video;
+use toro_store.input_batch;
+use toro_store.save_work;
+
+// Envelope v1: version, 16-byte ID, generation, profile, length-prefixed original,
+// then the output namespace, hex video ID and generation. All integers are big endian.
+// A lease claim prefixes the envelope with the Herald token, wall expiry, job ID,
+// redelivery count and monotonic expiry in milliseconds. Finish adds duration in ms
+// after the claim; zero records a permanent media validation failure.
+
+pub fn worker_response(status: Int, body: Bytes) -> HttpResponse
+  intent "Return a bounded private conversion protocol response"
+  requires none
+  ensures none
+  effects none
+{
+  return HttpResponse.new(status, body).with_header(&"cache-control", &"no-store".as_bytes());
+}
+
+fn active(input: &Input) -> Bool
+  intent "Identify conversion states still eligible for work"
+  requires none
+  ensures none
+  effects none
+{
+  return input.processing == Processing.Queued || input.processing == Processing.Processing;
+}
+
+fn u63(bytes: &Bytes, offset: Int) -> Int
+  intent "Read an unsigned big-endian value representable in the DB"
+  requires none
+  ensures none
+  effects none
+{
+  let high = bytes.read_u32_be(offset).unwrap_or(2147483648);
+  let low = bytes.read_u32_be(offset + 4).unwrap_or(0);
+  if high >= 2147483648 {
+    return -1;
+  }
+  return high * 4294967296 + low;
+}
+
+fn envelope(input: &Input) -> Bytes
+  intent "Bind protocol version, video ID, generation, profile, original and logical output"
+  requires none
+  ensures none
+  effects none
+{
+  let original = input.original_ref.as_bytes();
+  let mut payload = Bytes.new();
+  payload.push(1);
+  payload.extend(&input.id);
+  payload.push_u64_be(input.generation);
+  payload.push_u64_be(input.profile);
+  payload.push_u16_be(original.byte_len());
+  payload.extend(&original);
+  payload.extend(&"conversion/".as_bytes());
+  payload.extend(&hex(&input.id));
+  payload.push_u64_be(input.generation);
+  return payload;
+}
+
+fn input_at(inputs: &List<Input>, i: Int) -> Result<Input, DbError>
+  intent "Make an owned copy of a row from the bounded scan"
+  requires none
+  ensures none
+  effects none
+{
+  return match inputs.get(i) {
+    Some(input) => Ok(input.clone()),
+    None => Err(DbError.Corrupt("Missing conversion row")),
+  };
+}
+
+pub fn expire_batch(database: &mut Database, after: &Bytes, wall: Int, work_seconds: Int) -> Result<Bytes, DbError>
+  intent "Initialize legacy deadlines and reclaim expired work even when Herald is unavailable"
+  requires none
+  ensures none
+  effects fs
+{
+  let inputs = input_batch(&mut database, &after)?;
+  let mut i = 0;
+  let mut cursor = Bytes.new();
+  while i < inputs.len() {
+    let input = input_at(&inputs, i)?;
+    cursor = input.id.clone();
+    if active(&input) && (input.work_deadline == 0 || wall >= input.work_deadline) {
+      let mut video = get_video(&mut database, &input.id)?.ok_or(DbError.Corrupt("Missing conversion video"))?;
+      let attempt = video.attempt.clone();
+      let mut updated = input.clone();
+      if input.work_deadline == 0 {
+        updated.work_deadline = wall + work_seconds;
+        updated.dispatch_pending = true;
+      } else {
+        updated.processing = Processing.Failed;
+        updated.failure = "processing_deadline";
+        updated.dispatch_pending = false;
+        video.processing = Processing.Failed;
+        video.attempt = Bytes.new();
+        video.updated_at = wall;
+      }
+      let _ = save_work(&mut database, &video, &updated, &input, &attempt)?;
+    }
+    i = i + 1;
+  }
+  if inputs.len() < 64 {
+    return Ok(Bytes.new());
+  }
+  return Ok(cursor);
+}
+
+fn pending(database: &mut Database, cursor: &Bytes, wall: Int) -> Result<HttpResponse, DbError>
+  intent "Page the durable outbox without changing it before enqueue confirmation"
+  requires none
+  ensures none
+  effects fs
+{
+  if cursor.byte_len() != 0 && cursor.byte_len() != 16 {
+    return Ok(worker_response(400, Bytes.new()));
+  }
+  let inputs = input_batch(&mut database, &cursor)?;
+  let mut i = 0;
+  let mut last = Bytes.new();
+  while i < inputs.len() {
+    let input = input_at(&inputs, i)?;
+    last = input.id.clone();
+    if input.dispatch_pending && active(&input) && wall < input.work_deadline {
+      return Ok(worker_response(200, envelope(&input)));
+    }
+    i = i + 1;
+  }
+  if inputs.len() == 64 {
+    return Ok(worker_response(202, last));
+  }
+  return Ok(worker_response(204, Bytes.new()));
+}
+
+pub fn command(database: &mut Database, operation: &String, body: &Bytes, wall: Int, monotonic: Int, work_seconds: Int) -> Result<HttpResponse, DbError>
+  intent "Apply private dispatch, lease and result commands against the current generation"
+  requires none
+  ensures none
+  effects fs
+{
+  if operation == "pending" {
+    return pending(&mut database, &body, wall);
+  }
+  let offset = match operation.clone() {
+    "sent" => 0,
+    "begin" => 48,
+    "finish" => 56,
+    "reprocess" => 0,
+    _ => -1,
+  };
+  if offset < 0 {
+    return Ok(worker_response(404, Bytes.new()));
+  }
+  let id = body.slice(offset + 1, offset + 17).unwrap_or(Bytes.new());
+  if body.get(offset) != Some(1) || id.byte_len() != 16 {
+    return Ok(worker_response(400, Bytes.new()));
+  }
+  if operation == "reprocess" && body.byte_len() != 25 {
+    return Ok(worker_response(400, Bytes.new()));
+  }
+  let found = get_input(&mut database, &id)?;
+  if found.is_none() {
+    return Ok(worker_response(410, Bytes.new()));
+  }
+  let input = found.ok_or(DbError.Corrupt("Missing conversion input"))?;
+  let mut video = get_video(&mut database, &id)?.ok_or(DbError.Corrupt("Missing conversion video"))?;
+  let attempt = video.attempt.clone();
+  let mut updated = input.clone();
+  if video.publication == Publication.Deleted {
+    return Ok(worker_response(410, Bytes.new()));
+  }
+  if operation == "reprocess" {
+    if u63(&body, 17) != input.generation || input.generation == 9223372036854775807 {
+      return Ok(worker_response(409, Bytes.new()));
+    }
+    updated.generation = input.generation + 1;
+    updated.work_deadline = wall + work_seconds;
+    updated.dispatch_pending = true;
+    updated.artifact_ref = "";
+    updated.verified_length = 0;
+    updated.failure = "";
+    updated.processing = Processing.Queued;
+    video.processing = Processing.Queued;
+    video.attempt = Bytes.new();
+    video.updated_at = wall;
+  } else {
+    let offered = body.slice(offset, body.byte_len()).unwrap_or(Bytes.new());
+    if offered != envelope(&input) || !active(&input) || wall >= input.work_deadline {
+      return Ok(worker_response(410, Bytes.new()));
+    }
+    if operation == "sent" {
+      updated.dispatch_pending = false;
+    } else {
+      let lease = body.slice(0, 48).unwrap_or(Bytes.new());
+      let until = u63(&lease, 16);
+      let job = u63(&lease, 24);
+      let delivery = u63(&lease, 32);
+      let lease_end = u63(&lease, 40);
+      if until <= wall || until > wall + 90 || lease_end <= monotonic || lease_end > monotonic + 90000 || job < 0 || delivery < 0 {
+        return Ok(worker_response(409, Bytes.new()));
+      }
+      if operation == "begin" {
+        if attempt == lease {
+          return Ok(worker_response(200, Bytes.new()));
+        }
+        // Reopening Herald invalidates persisted leases and increments delivery.
+        let redelivered = u63(&attempt, 24) == job && delivery > u63(&attempt, 32);
+        if u63(&attempt, 16) > wall && u63(&attempt, 40) > monotonic && !redelivered {
+          if u63(&attempt, 24) != job {
+            // Another Herald job already owns this generation and its retries.
+            return Ok(worker_response(204, Bytes.new()));
+          }
+          return Ok(worker_response(409, Bytes.new()));
+        }
+        updated.processing = Processing.Processing;
+        updated.dispatch_pending = false;
+        video.processing = Processing.Processing;
+        video.attempt = lease;
+        video.updated_at = wall;
+      } else {
+        if input.processing != Processing.Processing || attempt != lease {
+          return Ok(worker_response(410, Bytes.new()));
+        }
+        let length = u63(&body, 48);
+        if length < 0 || length > 600000 {
+          return Ok(worker_response(400, Bytes.new()));
+        }
+        updated.processing = Processing.Ready;
+        if length == 0 {
+          updated.processing = Processing.Failed;
+          updated.failure = "invalid_media";
+        } else {
+          let mut reference = "conversion/".as_bytes();
+          reference.extend(&hex(&lease.slice(0, 16).unwrap_or(Bytes.new())));
+          reference.extend(&"/video.mp4".as_bytes());
+          updated.artifact_ref = reference.to_string_utf8().unwrap_or("");
+          updated.verified_length = length;
+        }
+        video.processing = updated.processing.clone();
+        video.attempt = Bytes.new();
+        video.updated_at = wall;
+      }
+    }
+  }
+  if save_work(&mut database, &video, &updated, &input, &attempt)? {
+    return Ok(worker_response(200, Bytes.new()));
+  }
+  return Ok(worker_response(409, Bytes.new()));
+}

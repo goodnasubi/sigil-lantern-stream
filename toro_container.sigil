@@ -1,0 +1,40 @@
+module toro_container
+  targets server
+  trust none
+
+use container.oci_spec.generate_oci_config_json;
+use container.spec.RestartPolicy;
+use container.spec.default_secure_isolation;
+use container.spec.new_container_spec;
+use container.spec.new_env_var;
+use container.spec.new_mount;
+use container.spec.new_resources;
+
+pub fn main() -> Int
+  intent "Generate the sigil-container OCI configuration for one isolated conversion"
+  requires none
+  ensures none
+  effects console, env, process
+{
+  let mut args = List.new();
+  args.push("/usr/bin/python3");
+  args.push("/app");
+  let mut vars = List.new();
+  vars.push(new_env_var("PATH", "/usr/bin:/bin"));
+  vars.push(new_env_var("HOME", "/work"));
+  vars.push(new_env_var("TMPDIR", "/work"));
+  let mut mounts = List.new();
+  mounts.push(new_mount(env.get(&"TORO_CONTAINER_INPUT").unwrap_or(""), "/input.mp4", true, "bind"));
+  let spec = new_container_spec(env.get(&"TORO_CONTAINER_DIGEST").unwrap_or(""), args, vars, "/work", default_secure_isolation(), new_resources(536870912, 100000, 32, 67108864, 65536), false, List.new(), mounts, List.new(), RestartPolicy.No);
+  match generate_oci_config_json(&spec) {
+    Ok(config) => {
+      console.log(&config);
+      process.exit(0);
+      return 0;
+    }
+    Err(_) => {
+      process.exit(1);
+      return 1;
+    }
+  }
+}
