@@ -38,6 +38,17 @@ cp "$rune"/sigil/rune*.sigil "$root/"
 cp "$stash"/stash/*.sigil "$root/stash/"
 cp "$repo"/contract.sigil "$repo"/toro_*.sigil "$root/"
 
+if [ "${TORO_STAGE3:-0}" = 1 ]; then
+  container=${SIGIL_CONTAINER:-"$scratch/container"}
+  herald=${SIGIL_HERALD:-"$scratch/herald"}
+  fetch_pinned "$container" https://github.com/goodnasubi/sigil-container.git 6d42183935ffce211e2841da4c175ff58abee8d0
+  fetch_pinned "$herald" https://github.com/goodnasubi/sigil-herald-queue.git c02dd0db5c52d3f5fe455d975c9c11d824b4de42
+  cp -R "$container/container" "$root/"
+  cp "$herald"/herald_*.sigil "$repo"/worker/toro_herald.sigil "$root/"
+  "$sigil" build --root "$root" "$root/toro_container.sigil" main -o "$out/toro-container-config"
+  "$sigil" build --root "$root" "$root/toro_herald.sigil" main -o "$out/toro-herald"
+fi
+
 "$sigil" check --trust-base toro_server --root "$root" "$root/toro_server.sigil"
 "$sigil" build --trust-base toro_server --root "$root" "$root/toro_server.sigil" main -o "$out/toro"
 "$sigil" build --raw-argv --root "$root" "$root/rune_cli.sigil" main -o "$out/rune-cli"

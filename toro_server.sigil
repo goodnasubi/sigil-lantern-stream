@@ -31,6 +31,9 @@ use toro_catalog.params;
 use toro_catalog.parse_id;
 use toro_catalog.public_cursor;
 use toro_catalog.video_json;
+use toro_conversion.command;
+use toro_conversion.expire_batch;
+use toro_conversion.worker_response;
 use toro_page.post_page;
 use toro_page.post_script;
 use toro_store.open;
@@ -70,6 +73,8 @@ struct Service {
   origin: String,
   posters: List<String>,
   upload: Uploads,
+  worker_key: Bytes,
+  operator_key: Bytes,
 }
 
 fn authorized(service: &mut Service, request: &HttpRequest) -> Result<Bytes, Int>
@@ -398,6 +403,42 @@ fn dispatch(service: &mut Service, stream: &TcpStream, message: &Message) -> Res
   return Ok(failure(404, &"not_found"));
 }
 
+fn conversion_request(service: &mut Service, stream: &TcpStream, message: &Message) -> Result<HttpResponse, DbError>
+  intent "Serve only conversion commands on the separate loopback listener"
+  requires none
+  ensures none
+  effects clock, fs, net.server, task.spawn, task.suspend
+{
+  let path = message.request.path();
+  let method = message.request.method();
+  if method == "POST" && path.slice(0, 17).unwrap_or(Bytes.new()) == "/_toro/transform/".as_bytes() {
+    let operation = path.slice(17, path.byte_len()).unwrap_or(Bytes.new()).to_string_utf8().unwrap_or("");
+    let mut expected = service.worker_key.clone();
+    if operation == "reprocess" {
+      expected = service.operator_key.clone();
+    }
+    let key = one_header(&message.request, &"authorization").unwrap_or(Bytes.new());
+    if expected.byte_len() == 0 || !ct_eq(&key, &expected) {
+      return Ok(failure(404, &"not_found"));
+    }
+    if message.size > 512 {
+      return Ok(worker_response(413, Bytes.new()));
+    }
+    let now = monotonic_ms().ok_or(DbError.Io("Monotonic clock unavailable"))?;
+    match read_body(&stream, &message, now + 3000, &None) {
+      Ok(body) => {
+        let wall = now_unix().ok_or(DbError.Io("Wall clock unavailable"))?;
+        let monotonic = monotonic_ms().ok_or(DbError.Io("Monotonic clock unavailable"))?;
+        return command(&mut service.database, &operation, &body, wall, monotonic, service.upload.work_seconds);
+      }
+      Err(status) => {
+        return Ok(worker_response(status, Bytes.new()));
+      }
+    }
+  }
+  return Ok(failure(404, &"not_found"));
+}
+
 fn checkpoint_if_needed(database: &mut Database) -> Result<Bool, DbError>
   intent "Keep WAL headroom for the next transaction"
   requires none
@@ -410,7 +451,7 @@ fn checkpoint_if_needed(database: &mut Database) -> Result<Bool, DbError>
   return Ok(false);
 }
 
-fn serve(listener: &TcpListener, service: &mut Service) -> Result<Bool, DbError>
+fn serve(listener: &TcpListener, worker: &Option<TcpListener>, service: &mut Service) -> Result<Bool, DbError>
   intent "Reconcile on idle ticks and between requests, serving at most one buffered connection"
   requires none
   ensures none
@@ -420,14 +461,33 @@ fn serve(listener: &TcpListener, service: &mut Service) -> Result<Bool, DbError>
   if parser_limit < 4096 {
     parser_limit = 4096;
   }
+  let mut conversion_cursor = Bytes.new();
   while true {
     let now = now_unix().ok_or(DbError.Io("Wall clock unavailable"))?;
     let _ = recover(&mut service.database, &service.upload, monotonic_ms().ok_or(DbError.Io("Monotonic clock unavailable"))?, now)?;
+    conversion_cursor = expire_batch(&mut service.database, &conversion_cursor, now, service.upload.work_seconds)?;
     let _ = retry_pending_logouts(&mut service.sessions, &mut service.pending);
     let _ = checkpoint_if_needed(&mut service.database)?;
     let _ = checkpoint_if_needed(&mut service.users.database)?;
     let _ = checkpoint_if_needed(&mut service.sessions.database)?;
-    match task.timeout(1000, || listener.accept()) {
+    let mut wait = 1000;
+    match worker {
+      Some(private_listener) => {
+        wait = 100;
+        match task.timeout(25, || private_listener.accept()) {
+          Some(Ok(stream)) => {
+            let response = match read_head(&stream, 512) {
+              Ok(message) => conversion_request(&mut service, &stream, &message),
+              Err(status) => Ok(failure(status, &"invalid_request")),
+            }?;
+            send_response(&stream, &response);
+          }
+          _ => {}
+        }
+      }
+      None => {}
+    }
+    match task.timeout(wait, || listener.accept()) {
       Some(Ok(stream)) => {
         let response = match read_head(&stream, parser_limit) {
           Ok(message) => dispatch(&mut service, &stream, &message),
@@ -514,6 +574,29 @@ fn private_directory(path: &Bytes) -> Bool
   return okay;
 }
 
+fn valid_conversion_key(key: &Bytes) -> Bool
+  intent "Accept an absent credential or a 256-bit lowercase hexadecimal key"
+  requires none
+  ensures none
+  effects none
+{
+  if key.byte_len() == 0 {
+    return true;
+  }
+  if key.byte_len() != 64 {
+    return false;
+  }
+  let mut i = 0;
+  while i < 64 {
+    let c = key.get(i).unwrap_or(0);
+    if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
 fn run() -> Result<Bool, String>
   intent "Open real dependencies, reconcile persisted attempts, then start the local HTTP service"
   requires none
@@ -538,9 +621,22 @@ fn run() -> Result<Bool, String>
   let app_bytes = env.get(&"TORO_APP_BYTES").unwrap_or("1048576").parse_int().unwrap_or(-1);
   let ingress = env.get(&"TORO_INGRESS_BYTES").unwrap_or("1048576").parse_int().unwrap_or(-1);
   let time_ms = env.get(&"TORO_UPLOAD_MS").unwrap_or("30000").parse_int().unwrap_or(-1);
+  let work_seconds = env.get(&"TORO_WORK_SECONDS").unwrap_or("3600").parse_int().unwrap_or(-1);
+  if work_seconds < 1 || work_seconds > 86400 {
+    return Err("Invalid TORO_WORK_SECONDS");
+  }
   let disk_bytes = env.get(&"TORO_DISK_BYTES").unwrap_or("67108864").parse_int().unwrap_or(-1);
   if port < 0 || port > 65535 || app_bytes < 1 || app_bytes > 67108864 || ingress < 1 || time_ms < 1 || time_ms > 600000 || disk_bytes < 1 {
     return Err("Invalid Toro settings");
+  }
+  let worker_key = env.get(&"TORO_WORKER_KEY").unwrap_or("").as_bytes();
+  let operator_key = env.get(&"TORO_OPERATOR_KEY").unwrap_or("").as_bytes();
+  if !valid_conversion_key(&worker_key) || !valid_conversion_key(&operator_key) || (worker_key.byte_len() != 0 && worker_key == operator_key) {
+    return Err("Conversion credentials must be distinct 64-digit lowercase hex strings");
+  }
+  let worker_port = env.get(&"TORO_WORKER_PORT").unwrap_or("3001").parse_int().unwrap_or(-1);
+  if worker_port < 1 || worker_port > 65535 {
+    return Err("Invalid TORO_WORKER_PORT");
   }
   let posters = settings_posters(&env.get(&"TORO_POSTERS").unwrap_or(""))?;
   if !private_directory(&data.as_bytes()) {
@@ -562,15 +658,26 @@ fn run() -> Result<Bool, String>
   ingress_limits.push(ingress);
   let limits = upload_limits(app_bytes, ingress_limits, time_ms, 1, disk_bytes);
   let used = original_usage(&mut database).map_err(|error| "Could not read original usage")?;
-  let upload = uploads(media, effective_body_limit(&limits), time_ms, disk_bytes, used);
+  let upload = uploads(media, effective_body_limit(&limits), time_ms, disk_bytes, used, work_seconds);
   let wall = now_unix().ok_or("Wall clock unavailable")?;
   let _ = recover(&mut database, &upload, 9223372036854775807, wall).map_err(|error| "Could not reconcile receives")?;
+  let mut conversion_cursor = Bytes.new();
+  let mut reconciling = true;
+  while reconciling {
+    conversion_cursor = expire_batch(&mut database, &conversion_cursor, wall, work_seconds).map_err(|error| "Could not reconcile conversions")?;
+    let _ = checkpoint_if_needed(&mut database).map_err(|error| "Could not checkpoint conversion recovery")?;
+    reconciling = conversion_cursor.byte_len() != 0;
+  }
   let mut auth_config = default_http_config(origin.clone(), List.new());
   auth_config.trusted_proxies = List.new();
-  let mut service = Service { database: database, users: users, sessions: sessions, pending: new_pending_logouts(), gate: gate, auth: new_http_service(auth_config), origin: origin, posters: posters, upload: upload };
+  let mut service = Service { database: database, users: users, sessions: sessions, pending: new_pending_logouts(), gate: gate, auth: new_http_service(auth_config), origin: origin, posters: posters, upload: upload, worker_key: worker_key, operator_key: operator_key };
   let listener = net.listen(&"127.0.0.1", port, 64).map_err(|error| "Could not listen")?;
+  let mut worker = None;
+  if service.worker_key.byte_len() != 0 || service.operator_key.byte_len() != 0 {
+    worker = Some(net.listen(&"127.0.0.1", worker_port, 8).map_err(|error| "Could not listen for conversion commands")?);
+  }
   console.log(&listener.local_port());
-  return serve(&listener, &mut service).map_err(|error| "Toro service stopped");
+  return serve(&listener, &worker, &mut service).map_err(|error| "Toro service stopped");
 }
 
 pub fn main() -> Int

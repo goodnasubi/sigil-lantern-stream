@@ -1,0 +1,47 @@
+module toro_herald
+  targets server
+  trust none
+
+use herald_server.default_config;
+use herald_server.listen_on;
+use herald_server.open_hub;
+use herald_server.serve;
+use herald_server.share_hub;
+use herald_server.with_data_dir;
+use herald_server.with_limits;
+use herald_server.with_listen;
+use herald_server.with_queue;
+
+pub fn main() -> Int
+  intent "Run a loopback Herald v1 server with persistent Toro jobs"
+  requires none
+  ensures none
+  effects clock, console, env, fs, net.server, process, task
+{
+  let path = env.get(&"TORO_HERALD_DATA").unwrap_or("");
+  let port = env.get(&"TORO_HERALD_PORT").unwrap_or("7480").parse_int().unwrap_or(-1);
+  if path == "" || port < 0 || port > 65535 {
+    process.exit(1);
+    return 1;
+  }
+  let defaults = with_limits(default_config(), 64, 100000, 20);
+  let config = with_data_dir(with_queue(with_listen(defaults, "127.0.0.1", port), "toro.transform"), path);
+  match open_hub(config.clone()) {
+    Ok(hub) => {
+      match listen_on(&config) {
+        Ok(listener) => {
+          console.log(&listener.local_port());
+          return serve(&listener, &share_hub(hub));
+        }
+        Err(_) => {
+          process.exit(1);
+          return 1;
+        }
+      }
+    }
+    Err(_) => {
+      process.exit(1);
+      return 1;
+    }
+  }
+}

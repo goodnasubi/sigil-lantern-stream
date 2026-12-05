@@ -121,7 +121,7 @@ fn seed() -> Result<Bool, DbError>
   let mut database = open(metadata_dir)?;
   let private = Path.new(&root).join(&"private");
   let _ = fs.create_dir_all(&private).map_err(|error| DbError.Io("Fixture root failed"))?;
-  let config = uploads(private, 64, 100, 96, 0);
+  let config = uploads(private, 64, 100, 96, 0, 3600);
   let _ = fixture(&mut database, &alice, 1, "Sample", Publication.Published, 100)?;
   let _ = fixture(&mut database, &bob, 2, " SAMPLE ", Publication.Published, 100)?;
   let _ = fixture(&mut database, &bob, 3, "Sample reel", Publication.Published, 101)?;

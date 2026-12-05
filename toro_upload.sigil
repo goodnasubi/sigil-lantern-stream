@@ -24,6 +24,7 @@ pub struct Uploads {
   time_ms: Int,
   disk_limit: Int,
   used: Int,
+  work_seconds: Int,
 }
 
 pub struct Receive {
@@ -41,13 +42,13 @@ pub enum Admission {
   NoSpace,
 }
 
-pub fn uploads(root: Path, body_limit: Int, time_ms: Int, disk_limit: Int, used: Int) -> Uploads
+pub fn uploads(root: Path, body_limit: Int, time_ms: Int, disk_limit: Int, used: Int, work_seconds: Int) -> Uploads
   intent "Configure the private receiving area and its payload budgets"
   requires none
   ensures none
   effects none
 {
-  return Uploads { root: root, body_limit: body_limit, time_ms: time_ms, disk_limit: disk_limit, used: used };
+  return Uploads { root: root, body_limit: body_limit, time_ms: time_ms, disk_limit: disk_limit, used: used, work_seconds: work_seconds };
 }
 
 pub fn make_draft(database: &mut Database, owner: &Bytes, title: String, description: String, now: Int) -> Result<Video, DbError>
@@ -240,7 +241,7 @@ pub fn commit_original(database: &mut Database, config: &mut Uploads, receiving:
   video.attempt = Bytes.new();
   video.receive_deadline = 0;
   video.updated_at = wall;
-  let input = queued_input(video.id.clone(), receiving.operation.clone(), original, receiving.size, digest);
+  let input = queued_input(video.id.clone(), receiving.operation.clone(), original, receiving.size, digest, wall + config.work_seconds);
   let _ = finish_input(&mut database, &video, &input)?;
   config.used = config.used + input.size;
   return Ok(true);
