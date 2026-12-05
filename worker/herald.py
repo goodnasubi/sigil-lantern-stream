@@ -1,4 +1,4 @@
-"""Herald TCP protocol v1, pinned by scripts/build-stage3.sh."""
+"""Herald TCP protocol v1, pinned by scripts/build-stage2.sh."""
 
 import socket
 import struct

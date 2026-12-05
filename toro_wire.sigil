@@ -210,38 +210,64 @@ pub fn read_head(stream: &TcpStream, max_body: Int) -> Result<Message, Int>
   return Err(431);
 }
 
-pub fn read_body(stream: &TcpStream, message: &Message, deadline: Int, file: &Option<File>) -> Result<Bytes, Int>
-  intent "Consume exactly Content-Length, optionally writing each chunk to the private temporary file"
+pub struct BodyReader {
+  body: Bytes,
+  chunk: Bytes,
+  size: Int,
+}
+
+pub fn start_body(stream: &TcpStream, message: &Message) -> Result<BodyReader, Int>
+  intent "Send an interim response if requested and initialize body framing"
   requires none
   ensures none
-  effects clock, fs, net.server, task.spawn, task.suspend
+  effects clock, net.server, task.spawn, task.suspend
 {
   if message.expect_continue && !send(&stream, &"HTTP/1.1 100 Continue\r\n\r\n".as_bytes()) {
     return Err(400);
   }
-  let mut body = Bytes.new();
-  let mut chunk = message.initial.clone();
-  while body.byte_len() < message.size {
-    let remaining = message.size - body.byte_len();
-    if chunk.byte_len() == 0 {
-      chunk = read(&stream, min(remaining, 65536), deadline)?;
-    }
-    if chunk.byte_len() > remaining {
-      chunk = chunk.slice(0, remaining).map_err(|error| 400)?;
-    }
-    match file {
-      Some(output) => {
-        let _ = output.write_all_at(&chunk, body.byte_len()).map_err(|error| 507)?;
-      }
-      None => {}
-    }
-    body.extend(&chunk);
-    chunk = Bytes.new();
+  return Ok(BodyReader { body: Bytes.new(), chunk: message.initial.clone(), size: message.size });
+}
+
+pub fn read_body_chunk(reader: &mut BodyReader, stream: &TcpStream, deadline: Int, file: &Option<File>) -> Result<Bool, Int>
+  intent "Consume one bounded part of the body without losing progress on a read timeout"
+  requires none
+  ensures none
+  effects clock, fs, net.server, task.spawn, task.suspend
+{
+  if reader.body.byte_len() >= reader.size {
+    return Ok(true);
   }
+  let remaining = reader.size - reader.body.byte_len();
+  let mut chunk = reader.chunk.clone();
+  if chunk.byte_len() == 0 {
+    chunk = read(&stream, min(remaining, 65536), deadline)?;
+  }
+  if chunk.byte_len() > remaining {
+    chunk = chunk.slice(0, remaining).map_err(|error| 400)?;
+  }
+  match file {
+    Some(output) => {
+      let _ = output.write_all_at(&chunk, reader.body.byte_len()).map_err(|error| 507)?;
+    }
+    None => {}
+  }
+  reader.body.extend(&chunk);
+  reader.chunk = Bytes.new();
+  return Ok(reader.body.byte_len() == reader.size);
+}
+
+pub fn read_body(stream: &TcpStream, message: &Message, deadline: Int, file: &Option<File>) -> Result<Bytes, Int>
+  intent "Consume exactly Content-Length before the request deadline"
+  requires none
+  ensures none
+  effects clock, fs, net.server, task.spawn, task.suspend
+{
+  let mut reader = start_body(&stream, &message)?;
+  while !read_body_chunk(&mut reader, &stream, deadline, &file)? {}
   if monotonic_ms().ok_or(500)? >= deadline {
     return Err(408);
   }
-  return Ok(body);
+  return Ok(reader.body);
 }
 
 fn min(a: Int, b: Int) -> Int

@@ -9,6 +9,13 @@ import subprocess
 import sys
 
 INPUT = "/input.mp4"
+MAX_DURATION = 600
+# FFmpeg uses the same exit code for decode errors and operational failures.
+DECODE_ERRORS = (
+    b"error while decoding", b"error submitting packet to decoder",
+    b"error submitting a packet to the decoder", b"invalid data found when processing input",
+    b"corrupt decoded frame", b"packet corrupt",
+)
 
 
 def probe(path):
@@ -20,7 +27,7 @@ def probe(path):
     )
 
 
-def input_duration(path):
+def media_duration(path):
     result = probe(path)
     if result.returncode:
         if result.returncode < 0:
@@ -29,7 +36,7 @@ def input_duration(path):
     try:
         info = json.loads(result.stdout)
         duration = float(info["format"]["duration"])
-        if not math.isfinite(duration) or not 0 < duration <= 600:
+        if not math.isfinite(duration) or duration <= 0:
             return 0
         if "mp4" not in info["format"]["format_name"].split(","):
             return 0
@@ -41,26 +48,35 @@ def input_duration(path):
             return 0
     except (ValueError, TypeError, KeyError, StopIteration):
         return 0
-    return max(1, round(duration * 1000))
+    return duration
 
 
 def transcode(source, output):
-    if not input_duration(source):
+    duration = media_duration(source)
+    if not 0 < duration <= MAX_DURATION:
         return 0
-    subprocess.run(
+    result = subprocess.run(
         ["/usr/bin/ffmpeg", "-nostdin", "-v", "error", "-xerror",
          "-protocol_whitelist", "file", "-threads", "1", "-i", source,
          "-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "-1",
          "-map_chapters", "-1", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
          "-filter_threads", "1", "-c:v", "libx264", "-threads", "1",
          "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "23",
-         "-c:a", "aac", "-movflags", "+faststart", output],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+         "-c:a", "aac", "-t", str(MAX_DURATION), "-movflags", "+faststart", output],
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False,
     )
-    output_duration = input_duration(output)
+    if result.returncode:
+        diagnostic = result.stderr.lower()
+        if result.returncode > 0 and any(error in diagnostic for error in DECODE_ERRORS):
+            return 0
+        raise RuntimeError(f"ffmpeg failed ({result.returncode})")
+    output_duration = media_duration(output)
     if not output_duration:
         raise RuntimeError("invalid conversion output")
-    return output_duration
+    # AAC padding and final packet timestamps can extend the muxed output.
+    if output_duration > MAX_DURATION:
+        return 0
+    return max(1, round(output_duration * 1000))
 
 
 def time_limit(_signum, _frame):

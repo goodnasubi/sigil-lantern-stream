@@ -169,6 +169,9 @@ pub fn command(database: &mut Database, operation: &String, body: &Bytes, wall: 
   if body.get(offset) != Some(1) || id.byte_len() != 16 {
     return Ok(worker_response(400, Bytes.new()));
   }
+  if operation == "reprocess" && body.byte_len() != 25 {
+    return Ok(worker_response(400, Bytes.new()));
+  }
   let found = get_input(&mut database, &id)?;
   if found.is_none() {
     return Ok(worker_response(410, Bytes.new()));
@@ -181,7 +184,7 @@ pub fn command(database: &mut Database, operation: &String, body: &Bytes, wall: 
     return Ok(worker_response(410, Bytes.new()));
   }
   if operation == "reprocess" {
-    if body.byte_len() != 25 || u63(&body, 17) != input.generation || input.generation == 9223372036854775807 {
+    if u63(&body, 17) != input.generation || input.generation == 9223372036854775807 {
       return Ok(worker_response(409, Bytes.new()));
     }
     updated.generation = input.generation + 1;
@@ -217,6 +220,10 @@ pub fn command(database: &mut Database, operation: &String, body: &Bytes, wall: 
         // Reopening Herald invalidates persisted leases and increments delivery.
         let redelivered = u63(&attempt, 24) == job && delivery > u63(&attempt, 32);
         if u63(&attempt, 16) > wall && u63(&attempt, 40) > monotonic && !redelivered {
+          if u63(&attempt, 24) != job {
+            // Another Herald job already owns this generation and its retries.
+            return Ok(worker_response(204, Bytes.new()));
+          }
           return Ok(worker_response(409, Bytes.new()));
         }
         updated.processing = Processing.Processing;

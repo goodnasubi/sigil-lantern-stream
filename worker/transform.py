@@ -63,8 +63,10 @@ class Container:
     def __init__(self, generator, rootfs, digest, runtime, state):
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
             raise ValueError("expected a pinned worker image digest")
-        if not (rootfs / "app").is_file() or not (rootfs / "work").is_dir() or not (rootfs / "input.mp4").is_file():
-            raise ValueError("worker rootfs is missing /app, /work or /input.mp4")
+        if not (rootfs / "app").is_file() or not (rootfs / "input.mp4").is_file():
+            raise ValueError("worker rootfs is missing /app or /input.mp4")
+        if not all((rootfs / name).is_dir() for name in ("dev", "proc", "work")):
+            raise ValueError("worker rootfs is missing /dev, /proc or /work")
         runtime_path = shutil.which(runtime)
         if runtime_path is None:
             raise ValueError("OCI runtime executable not found")
@@ -75,11 +77,18 @@ class Container:
 
     def cleanup(self, name):
         try:
-            subprocess.run([*self.runtime, "delete", "--force", name], timeout=3,
-                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, check=True)
-        except (OSError, subprocess.SubprocessError) as error:
+            result = subprocess.run([*self.runtime, "delete", "--force", name], timeout=3,
+                                    stdin=subprocess.DEVNULL, capture_output=True)
+            if result.returncode:
+                # A failed startup may never have registered a container.
+                if any(record["id"] == name for record in self.containers()):
+                    result.check_returncode()
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
             raise IsolationError(f"cannot clean up OCI container {name}") from error
+
+    def containers(self):
+        output = subprocess.check_output([*self.runtime, "list", "--format", "json"], timeout=3)
+        return json.loads(output) or []
 
     def convert(self, original, attempt, until, name):
         # Only the single original is mounted from the host. The writable scratch mount
@@ -96,10 +105,19 @@ class Container:
                                    "TORO_CONTAINER_DIGEST": self.digest}, timeout=3,
         ))
         config["root"]["path"] = str(self.rootfs)
-        config["mounts"].append({
-            "destination": "/work", "type": "tmpfs", "source": "tmpfs",
-            "options": ["nosuid", "nodev", "noexec", "size=64m", "nr_inodes=256",
-                        "mode=0700", "uid=65532", "gid=65532"],
+        config["mounts"].extend([
+            {"destination": "/proc", "type": "proc", "source": "proc",
+             "options": ["ro", "nosuid", "nodev", "noexec"]},
+            {"destination": "/dev", "type": "tmpfs", "source": "tmpfs",
+             "options": ["nosuid", "noexec", "size=64k", "mode=0755"]},
+            {"destination": "/work", "type": "tmpfs", "source": "tmpfs",
+             "options": ["nosuid", "nodev", "noexec", "size=64m", "nr_inodes=256",
+                         "mode=0700", "uid=65532", "gid=65532"]},
+        ])
+        # Extend the pinned generator's default-deny profile for glibc access
+        # checks and Python's subprocess launch.
+        config["linux"]["seccomp"]["syscalls"].append({
+            "names": ["faccessat2", "vfork"], "action": "SCMP_ACT_ALLOW",
         })
         with tempfile.TemporaryDirectory(dir=attempt) as bundle:
             Path(bundle, "config.json").write_text(json.dumps(config), encoding="utf-8")
@@ -203,17 +221,22 @@ def run_delivery(toro, herald, container, originals, attempts):
                               timeout=min(2, remaining))
             return True
         # Refuse to submit a result on a connection lost during a Herald restart.
-        herald.ping()
+        try:
+            herald.ping()
+        except (QueueError, OSError):
+            shutil.rmtree(attempt, ignore_errors=True)
+            raise
         if time.monotonic() >= end - ACK_RESERVE:
+            shutil.rmtree(attempt, ignore_errors=True)
             return True
         # Keep any durable artifact if Toro's response is lost. Redelivery consults
         # the DB before transforming again.
         status, _ = toro.call("finish", claim + struct.pack("!Q", length) + lease.envelope)
-        if status == 410 and length:
-            shutil.rmtree(attempt)
+        if status in (409, 410):
+            shutil.rmtree(attempt, ignore_errors=True)
     remaining = end - time.monotonic()
     if remaining > 0:
-        if status in (200, 410):
+        if status in (200, 204, 410):
             herald.settle(lease, timeout=min(2, remaining))
         else:
             herald.settle(lease, delay=2, timeout=min(2, remaining))
@@ -275,8 +298,7 @@ def main():
 
 
 def recover_containers(container):
-    output = subprocess.check_output([*container.runtime, "list", "--format", "json"], timeout=3)
-    for record in json.loads(output) or []:
+    for record in container.containers():
         if re.fullmatch("[0-9a-f]{32}", record["id"]):
             container.cleanup(record["id"])
 

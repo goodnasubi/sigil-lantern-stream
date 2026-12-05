@@ -11,13 +11,14 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager
+from unittest.mock import Mock, patch
 
-from stage2 import ORIGIN, draft, login, owner_rows, register, request, server, upload
+from stage2 import ORIGIN, draft, login, owner_rows, partial, register, request, server, upload, wait_for_partial
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worker"))
-from herald import Herald, QueueError
+from herald import Herald, Lease, QueueError
 import media_app
-from transform import Container, Retry, Toro, convert_delivery, dispatch
+from transform import Container, Retry, Toro, convert_delivery, dispatch, run_delivery
 
 
 class FixtureMedia:
@@ -106,11 +107,13 @@ def test_pipeline(build, base, env, selector, operator, files, converter):
         assert dispatch(selector, herald, b"") == bytes.fromhex(video)
         assert selector.call("pending")[0] == 204
         leased = herald.dequeue(90)
-        old_claim = claim(leased)
+        old_claim = claim(leased, 90)
         assert selector.call("begin", old_claim + envelope)[0] == 200
         assert owner_rows(port, cookie)[video]["processing"] == "processing"
         queue_port = herald.port
     with server(build, env) as (port, _), queue_server(build, queue_data, queue_port) as herald:
+        cookie = login(port, "alice")
+        slow = draft(port, cookie, "Slow public upload")["id"]
         recovered = herald.dequeue(90)
         assert (recovered.job, recovered.delivery) == (leased.job, leased.delivery + 1)
         assert recovered.token != leased.token
@@ -120,7 +123,7 @@ def test_pipeline(build, base, env, selector, operator, files, converter):
             assert str(error) == "Herald error 23"
         else:
             raise AssertionError("Herald accepted the old token after restart")
-        recovered_claim = claim(recovered)
+        recovered_claim = claim(recovered, 90)
         assert selector.call("begin", recovered_claim + envelope)[0] == 200
         assert selector.call("finish", old_claim + struct.pack("!Q", 1000) + envelope)[0] == 410
         attempt = attempts / recovered.token.hex()
@@ -130,7 +133,13 @@ def test_pipeline(build, base, env, selector, operator, files, converter):
         duration = converter.convert(originals / original, attempt, time.monotonic() + 60,
                                      recovered.token.hex())
         committed = recovered_claim + struct.pack("!Q", duration) + envelope
-        assert selector.call("finish", committed)[0] == 200
+        # An admitted public upload holds its socket open while finish commits.
+        with partial(port, slow, cookie) as connection:
+            wait_for_partial(originals, b"first")
+            assert selector.call("finish", committed)[0] == 200
+            connection.sendall(b"x" * (24 - len(b"first")))
+            with connection.makefile("rb") as wire:
+                assert wire.readline().startswith(b"HTTP/1.1 200 ")
         assert selector.call("finish", committed)[0] == 410
         # Stop Herald before ACK and redeliver both copies.
     with server(build, env) as (port, _), queue_server(build, queue_data, queue_port) as herald:
@@ -142,6 +151,11 @@ def test_pipeline(build, base, env, selector, operator, files, converter):
         assert stats(herald) == (0, 0, 0, 0)
         assert set(attempts.iterdir()) == before == {attempt}
         assert (attempt / "video.mp4").stat().st_size > 0
+        dispatch(selector, herald, b"")
+        assert convert_delivery(selector, herald, converter, originals, attempts)
+        assert owner_rows(port, cookie)[slow]["processing"] == "failed"
+        request(operator.port, "POST", "/_toro/transform/reprocess", envelope[:24],
+                headers={"Authorization": operator.key}, status=400)
 
         assert operator.call("reprocess", envelope[:25])[0] == 200
         assert operator.call("reprocess", envelope[:25])[0] == 409
@@ -155,7 +169,7 @@ def test_pipeline(build, base, env, selector, operator, files, converter):
         assert owner_rows(port, cookie)[video]["processing"] == "ready"
         assert attempt in set(attempts.iterdir())
 
-        for name in ("format", "codec", "duration", "resolution"):
+        for name in ("format", "codec", "duration", "resolution", "decode"):
             video = draft(port, cookie, name)["id"]
             upload(port, video, files[name], cookie)
             dispatch(selector, herald, b"")
@@ -169,6 +183,9 @@ def test_pipeline(build, base, env, selector, operator, files, converter):
         short = herald.dequeue(3)
         short_claim = claim(short, 3)
         assert selector.call("begin", short_claim + short.envelope)[0] == 200
+        herald.enqueue(short.envelope)
+        assert convert_delivery(selector, herald, converter, originals, attempts)
+        assert stats(herald) == (0, 1, 0, 0)
         time.sleep(3.1)
         assert selector.call("finish", short_claim + struct.pack("!Q", 1000) + short.envelope)[0] == 409
         try:
@@ -217,6 +234,58 @@ def test_expiry(build, env, selector):
         assert selector.call("begin", lease + expired)[0] == 410
 
 
+def test_attempt_cleanup(base):
+    originals = base / "originals"
+    attempts = base / "attempts"
+    attempts.mkdir()
+    original = b"0" * 32 + b"-" + b"1" * 32 + b".mp4"
+    envelope = bytes(33) + struct.pack("!H", len(original)) + original
+    lease = Lease(1, 0, b"t" * 16, envelope)
+    attempt = attempts / lease.token.hex()
+
+    def convert(_original, directory, _deadline, _name):
+        (directory / "video.mp4").write_bytes(b"artifact")
+        return 1000
+
+    for expected in ("ping failed", 409, 410, "finish response lost"):
+        toro = Mock()
+        herald = Mock()
+        herald.dequeue.return_value = lease
+        responses = [(200, b"")]
+        if expected == "ping failed":
+            herald.ping.side_effect = QueueError(expected)
+        elif expected == "finish response lost":
+            responses.append(TimeoutError(expected))
+        else:
+            responses.append((expected, b""))
+        toro.call.side_effect = responses
+        try:
+            assert run_delivery(toro, herald, Mock(convert=convert), originals, attempts)
+        except (QueueError, TimeoutError) as error:
+            assert str(error) == expected
+        else:
+            assert expected in (409, 410)
+        assert attempt.exists() == (expected == "finish response lost")
+
+    toro = Mock()
+    toro.call.return_value = (200, b"")
+    herald = Mock()
+    herald.dequeue.return_value = Lease(2, 0, b"s" * 16, envelope)
+    with patch("transform.time.monotonic", side_effect=(0, 81)):
+        assert run_delivery(toro, herald, Mock(convert=convert), originals, attempts)
+    toro.call.assert_called_once()
+    assert not (attempts / herald.dequeue.return_value.token.hex()).exists()
+
+
+def test_duration_boundary():
+    ffmpeg = subprocess.CompletedProcess([], 0, stderr=b"")
+    with patch.object(media_app.subprocess, "run", return_value=ffmpeg):
+        with patch.object(media_app, "media_duration", side_effect=(600, 600)):
+            assert media_app.transcode("source", "output") == 600000
+        with patch.object(media_app, "media_duration", side_effect=(600, 600.001)):
+            assert media_app.transcode("source", "output") == 0
+
+
 def test_container_config(build, path):
     config = json.loads(subprocess.check_output(
         [build / "toro-container-config"],
@@ -255,7 +324,16 @@ def main(build):
         files = {"valid": fixture(path), "format": b"not mp4",
                  "codec": fixture(path, codec="mpeg4"), "duration": fixture(path, seconds=601),
                  "resolution": fixture(path, size="1922x64")}
+        # Retain the MP4 metadata but corrupt the first H.264 NAL length.
+        broken = bytearray(files["valid"])
+        start = broken.index(b"mdat") + 4
+        broken[start:start + 4] = b"\xff" * 4
+        path.write_bytes(broken)
+        assert media_app.media_duration(path) > 0
+        files["decode"] = bytes(broken)
         test_container_config(build, path)
+        test_attempt_cleanup(base)
+        test_duration_boundary()
         converter = FixtureMedia()
         if os.getenv("TORO_TEST_ROOTFS"):
             state = data / "runtime"

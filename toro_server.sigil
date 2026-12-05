@@ -60,8 +60,10 @@ use toro_wire.full_request;
 use toro_wire.monotonic_ms;
 use toro_wire.now_unix;
 use toro_wire.read_body;
+use toro_wire.read_body_chunk;
 use toro_wire.read_head;
 use toro_wire.send_response;
+use toro_wire.start_body;
 
 struct Service {
   database: Database,
@@ -155,11 +157,11 @@ fn create_temporary(path: &Path) -> Result<File, IoError>
   return Ok(file);
 }
 
-fn receive_file(service: &mut Service, stream: &TcpStream, message: &Message, active: &Receive) -> Result<HttpResponse, DbError>
+fn receive_file(service: &mut Service, worker: &Option<TcpListener>, stream: &TcpStream, message: &Message, active: &Receive) -> Result<HttpResponse, DbError>
   intent "Finish or reclaim an admitted receive, preserving the files if DB commit is uncertain"
   requires none
   ensures none
-  effects clock, fs, net.server, task.spawn, task.suspend
+  effects clock, console, fs, net.server, task
 {
   let mut file = None;
   let mut deadline = active.video.receive_deadline;
@@ -177,7 +179,7 @@ fn receive_file(service: &mut Service, stream: &TcpStream, message: &Message, ac
       }
     }
   }
-  let content = read_body(&stream, &message, deadline, &file);
+  let content = receive_body(&mut service, &worker, &stream, &message, deadline, &file)?;
   if content.is_err() {
     match file {
       Some(output) => {
@@ -228,11 +230,11 @@ fn receive_file(service: &mut Service, stream: &TcpStream, message: &Message, ac
   return Ok(respond_video(200, video_json(&confirmed, true)));
 }
 
-fn upload_request(service: &mut Service, stream: &TcpStream, message: &Message, id: &Bytes) -> Result<HttpResponse, DbError>
+fn upload_request(service: &mut Service, worker: &Option<TcpListener>, stream: &TcpStream, message: &Message, id: &Bytes) -> Result<HttpResponse, DbError>
   intent "Validate the authenticated origin, ownership and budgets before reading MP4 bytes"
   requires none
   ensures none
-  effects clock, fs, net.server, random, task.spawn, task.suspend
+  effects clock, console, fs, net.server, random, task
 {
   let actor = authorized(&mut service, &message.request);
   if actor.is_err() {
@@ -255,7 +257,7 @@ fn upload_request(service: &mut Service, stream: &TcpStream, message: &Message, 
   let wall = now_unix().ok_or(DbError.Io("Wall clock unavailable"))?;
   let owner = actor.unwrap_or(Bytes.new());
   return match admit(&mut service.database, &service.upload, &id, &owner, operation.unwrap_or(Bytes.new()), message.size, now, wall)? {
-    Admission.Accepted(active) => receive_file(&mut service, &stream, &message, &active),
+    Admission.Accepted(active) => receive_file(&mut service, &worker, &stream, &message, &active),
     Admission.Missing => Ok(failure(404, &"video_not_found")),
     Admission.Conflict => Ok(failure(409, &"conflicting_upload")),
     Admission.TooLarge => Ok(failure(413, &"payload_too_large")),
@@ -357,17 +359,17 @@ fn body_request(stream: &TcpStream, message: &Message) -> Result<HttpRequest, In
   return full_request(&message, &body);
 }
 
-fn dispatch(service: &mut Service, stream: &TcpStream, message: &Message) -> Result<HttpResponse, DbError>
+fn dispatch(service: &mut Service, worker: &Option<TcpListener>, stream: &TcpStream, message: &Message) -> Result<HttpResponse, DbError>
   intent "Route one request, keeping connection and body buffering within a single service slot"
   requires none
   ensures none
-  effects clock, fs, net.server, random, task.spawn, task.suspend
+  effects clock, console, fs, net.server, random, task
 {
   let path = message.request.path();
   let method = message.request.method();
   let id = route_id(&path);
   if method == "PUT" && id.is_some() {
-    return upload_request(&mut service, &stream, &message, &id.unwrap_or(Bytes.new()));
+    return upload_request(&mut service, &worker, &stream, &message, &id.unwrap_or(Bytes.new()));
   }
   if method == "GET" && message.size == 0 {
     if path == "/api/catalog".as_bytes() {
@@ -439,6 +441,93 @@ fn conversion_request(service: &mut Service, stream: &TcpStream, message: &Messa
   return Ok(failure(404, &"not_found"));
 }
 
+fn accept_conversion(listener: &TcpListener, service: &mut Service, wait: Int) -> Result<Bool, DbError>
+  intent "Process a private connection on the same owner of the metadata database"
+  requires none
+  ensures none
+  effects clock, console, fs, net.server, task
+{
+  match task.timeout(wait, || listener.accept()) {
+    Some(Ok(stream)) => {
+      let response = match read_head(&stream, 512) {
+        Ok(message) => conversion_request(&mut service, &stream, &message),
+        Err(status) => Ok(failure(status, &"invalid_request")),
+      }?;
+      let _ = checkpoint_if_needed(&mut service.database)?;
+      send_response(&stream, &response);
+      return Ok(true);
+    }
+    Some(Err(NetError.Closed)) => {
+      return Err(DbError.Io("Conversion listener closed"));
+    }
+    Some(Err(NetError.Other)) => {
+      console.log(&"Could not accept conversion connection, retrying");
+      let (sender, receiver) = task.channel();
+      let waited = task.timeout(100, || receiver.recv());
+      let _ = waited.unwrap_or(0);
+      let _ = sender;
+    }
+    Some(Err(_)) => {
+      return Err(DbError.Io("Could not accept conversion connection"));
+    }
+    None => {}
+  }
+  return Ok(false);
+}
+
+fn receive_body(service: &mut Service, worker: &Option<TcpListener>, stream: &TcpStream, message: &Message, deadline: Int, file: &Option<File>) -> Result<Result<Bytes, Int>, DbError>
+  intent "Yield to conversion commands while waiting for public upload bytes"
+  requires none
+  ensures none
+  effects clock, console, fs, net.server, task
+{
+  if worker.is_none() {
+    return Ok(read_body(&stream, &message, deadline, &file));
+  }
+  let started = start_body(&stream, &message);
+  if started.is_err() {
+    return Ok(Err(error_status(&started, 500)));
+  }
+  let mut reader = started.map_err(|error| DbError.Io("Could not start receive"))?;
+  let mut next_poll = 0;
+  while true {
+    let mut now = monotonic_ms().ok_or(DbError.Io("Monotonic clock unavailable"))?;
+    if now >= deadline {
+      return Ok(Err(408));
+    }
+    if now >= next_poll {
+      match worker {
+        Some(listener) => {
+          let _ = accept_conversion(&listener, &mut service, 1)?;
+        }
+        None => {}
+      }
+      now = monotonic_ms().ok_or(DbError.Io("Monotonic clock unavailable"))?;
+      next_poll = now + 100;
+    }
+    let mut read_until = next_poll;
+    if deadline < read_until {
+      read_until = deadline;
+    }
+    match read_body_chunk(&mut reader, &stream, read_until, &file) {
+      Ok(true) => {
+        if monotonic_ms().ok_or(DbError.Io("Monotonic clock unavailable"))? >= deadline {
+          return Ok(Err(408));
+        }
+        return Ok(Ok(reader.body));
+      }
+      Ok(false) => {}
+      Err(408) => {
+        next_poll = 0;
+      }
+      Err(status) => {
+        return Ok(Err(status));
+      }
+    }
+  }
+  return Ok(Err(408));
+}
+
 fn checkpoint_if_needed(database: &mut Database) -> Result<Bool, DbError>
   intent "Keep WAL headroom for the next transaction"
   requires none
@@ -455,44 +544,43 @@ fn serve(listener: &TcpListener, worker: &Option<TcpListener>, service: &mut Ser
   intent "Reconcile on idle ticks and between requests, serving at most one buffered connection"
   requires none
   ensures none
-  effects clock, fs, net.server, random, task
+  effects clock, console, fs, net.server, random, task
 {
   let mut parser_limit = service.upload.body_limit;
   if parser_limit < 4096 {
     parser_limit = 4096;
   }
   let mut conversion_cursor = Bytes.new();
+  let mut next_scan = 0;
   while true {
-    let now = now_unix().ok_or(DbError.Io("Wall clock unavailable"))?;
-    let _ = recover(&mut service.database, &service.upload, monotonic_ms().ok_or(DbError.Io("Monotonic clock unavailable"))?, now)?;
-    conversion_cursor = expire_batch(&mut service.database, &conversion_cursor, now, service.upload.work_seconds)?;
-    let _ = retry_pending_logouts(&mut service.sessions, &mut service.pending);
-    let _ = checkpoint_if_needed(&mut service.database)?;
-    let _ = checkpoint_if_needed(&mut service.users.database)?;
-    let _ = checkpoint_if_needed(&mut service.sessions.database)?;
+    let monotonic = monotonic_ms().ok_or(DbError.Io("Monotonic clock unavailable"))?;
+    if monotonic >= next_scan {
+      let now = now_unix().ok_or(DbError.Io("Wall clock unavailable"))?;
+      let _ = recover(&mut service.database, &service.upload, monotonic, now)?;
+      conversion_cursor = expire_batch(&mut service.database, &conversion_cursor, now, service.upload.work_seconds)?;
+      let _ = retry_pending_logouts(&mut service.sessions, &mut service.pending);
+      let _ = checkpoint_if_needed(&mut service.database)?;
+      let _ = checkpoint_if_needed(&mut service.users.database)?;
+      let _ = checkpoint_if_needed(&mut service.sessions.database)?;
+      next_scan = monotonic + 1000;
+    }
     let mut wait = 1000;
     match worker {
       Some(private_listener) => {
         wait = 100;
-        match task.timeout(25, || private_listener.accept()) {
-          Some(Ok(stream)) => {
-            let response = match read_head(&stream, 512) {
-              Ok(message) => conversion_request(&mut service, &stream, &message),
-              Err(status) => Ok(failure(status, &"invalid_request")),
-            }?;
-            send_response(&stream, &response);
-          }
-          _ => {}
-        }
+        let _ = accept_conversion(&private_listener, &mut service, 25)?;
       }
       None => {}
     }
     match task.timeout(wait, || listener.accept()) {
       Some(Ok(stream)) => {
         let response = match read_head(&stream, parser_limit) {
-          Ok(message) => dispatch(&mut service, &stream, &message),
+          Ok(message) => dispatch(&mut service, &worker, &stream, &message),
           Err(status) => Ok(failure(status, &"invalid_request")),
         }?;
+        let _ = checkpoint_if_needed(&mut service.database)?;
+        let _ = checkpoint_if_needed(&mut service.users.database)?;
+        let _ = checkpoint_if_needed(&mut service.sessions.database)?;
         send_response(&stream, &response);
       }
       Some(Err(NetError.Closed)) => {}
