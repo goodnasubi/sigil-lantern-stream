@@ -1,0 +1,675 @@
+module contract
+  targets server
+  trust none
+
+pub enum Processing {
+  Draft,
+  Receiving,
+  Queued,
+  Processing,
+  Ready,
+  Failed,
+}
+
+pub enum Publication {
+  Unpublished,
+  Publishing,
+  Published,
+  Unpublishing,
+  Deleted,
+}
+
+// Values supplied by the auth and clock boundaries. Time is monotonic and
+// deadlines are exclusive. IDs in the mock are positive, opaque references.
+pub struct Principal {
+  subject: Int,
+  can_post: Bool,
+  operator: Bool,
+}
+
+pub struct Clock {
+  now: Int,
+}
+
+pub struct Limits {
+  app_bytes: Int,
+  ingress_bytes: List<Int>,
+  upload_time: Int,
+  concurrent: Int,
+  disk_bytes: Int,
+}
+
+// Shared by all managed videos. Disk includes existing use plus accepted bytes;
+// moving a temporary upload to its original path does not charge it twice.
+pub struct Usage {
+  receiving: Int,
+  disk_bytes: Int,
+}
+
+pub struct Video {
+  id: Int,
+  owner: Int,
+  title: String,
+  processing: Processing,
+  publication: Publication,
+  serial: Int,
+  upload_attempt: Int,
+  upload_started: Int,
+  temporary_bytes: Int,
+  original_bytes: Int,
+  digest: Int,
+  upload_operation: Int,
+  generation: Int,
+  processing_deadline: Int,
+  dispatch_pending: Bool,
+  worker_attempt: Int,
+  lease_deadline: Int,
+  ready_generation: Int,
+  private_generations: List<Int>,
+  retained_generation: Int,
+  published_generation: Int,
+  published_at: Int,
+  publication_operation: Int,
+  pending_generation: Int,
+}
+
+pub struct Work {
+  video_id: Int,
+  generation: Int,
+  attempt: Int,
+}
+
+pub enum Outcome {
+  Verified,
+  Invalid,
+  PermanentFailure,
+  RetryExhausted,
+  Retry,
+}
+
+pub enum SourceFormat {
+  Mp4H264Aac,
+  Mp4H264Silent,
+  Unsupported,
+}
+
+pub struct MediaLimits {
+  duration: Int,
+  width: Int,
+  height: Int,
+  response_bytes: Int,
+}
+
+pub fn media_limits(duration: Int, width: Int, height: Int, response_bytes: Int) -> MediaLimits
+  intent "Capture deployment bounds for media verification"
+  requires none
+  ensures none
+  effects none
+{
+  return MediaLimits { duration: duration, width: width, height: height, response_bytes: response_bytes };
+}
+
+pub fn inspect_media(limits: &MediaLimits, format: SourceFormat, duration: Int, width: Int, height: Int, largest_response: Int, all_mime_valid: Bool) -> Outcome
+  intent "Classify inspected source media and the complete private output manifest"
+  requires none
+  ensures none
+  effects none
+{
+  match format {
+    SourceFormat.Unsupported => {
+      return Outcome.Invalid;
+    }
+    _ => {}
+  }
+  if duration <= 0 || duration > limits.duration || width <= 0 || width > limits.width || height <= 0 || height > limits.height || largest_response <= 0 || largest_response > limits.response_bytes || !all_mime_valid {
+    return Outcome.Invalid;
+  }
+  return Outcome.Verified;
+}
+
+pub fn principal(subject: Int, can_post: Bool, is_operator: Bool) -> Principal
+  intent "Represent an authentication boundary result"
+  requires none
+  ensures none
+  effects none
+{
+  return Principal { subject: subject, can_post: can_post, operator: is_operator };
+}
+
+pub fn clock_snapshot(now: Int) -> Clock
+  intent "Represent a monotonic clock reading"
+  requires now >= 0
+  ensures none
+  effects none
+{
+  return Clock { now: now };
+}
+
+pub fn storage_usage(disk_bytes: Int) -> Usage
+  intent "Start the mock store with existing disk use"
+  requires disk_bytes >= 0
+  ensures none
+  effects none
+{
+  return Usage { receiving: 0, disk_bytes: disk_bytes };
+}
+
+pub fn upload_limits(app_bytes: Int, ingress_bytes: List<Int>, upload_time: Int, concurrent: Int, disk_bytes: Int) -> Limits
+  intent "Set the upload policy and ingress limits"
+  requires none
+  ensures none
+  effects none
+{
+  return Limits { app_bytes: app_bytes, ingress_bytes: ingress_bytes, upload_time: upload_time, concurrent: concurrent, disk_bytes: disk_bytes };
+}
+
+pub fn work_reference(video_id: Int, generation: Int, attempt: Int) -> Work
+  intent "Decode a result reference supplied by the worker boundary"
+  requires none
+  ensures none
+  effects none
+{
+  return Work { video_id: video_id, generation: generation, attempt: attempt };
+}
+
+pub fn new_video(id: Int, actor: &Principal) -> Option<Video>
+  intent "Create a draft for an authenticated poster using a store-assigned ID"
+  requires none
+  ensures none
+  effects none
+{
+  if id <= 0 || actor.subject <= 0 || !actor.can_post {
+    return None;
+  }
+  return Some(Video { id: id, owner: actor.subject, title: "", processing: Processing.Draft, publication: Publication.Unpublished, serial: 0, upload_attempt: 0, upload_started: 0, temporary_bytes: 0, original_bytes: 0, digest: 0, upload_operation: 0, generation: 0, processing_deadline: 0, dispatch_pending: false, worker_attempt: 0, lease_deadline: 0, ready_generation: 0, private_generations: List.new(), retained_generation: 0, published_generation: 0, published_at: 0, publication_operation: 0, pending_generation: 0 });
+}
+
+fn live(video: &Video) -> Bool
+  intent "A deletion tombstone blocks further updates"
+  requires none
+  ensures none
+  effects none
+{
+  return match video.publication.clone() {
+    Publication.Deleted => false,
+    _ => true,
+  };
+}
+
+pub fn owner_can_manage(video: &Video, actor: &Principal) -> Bool
+  intent "Require an authenticated poster matching the immutable owner"
+  requires none
+  ensures none
+  effects none
+{
+  return live(&video) && actor.subject > 0 && actor.can_post && actor.subject == video.owner;
+}
+
+pub fn edit(video: &mut Video, actor: &Principal, title: String) -> Bool
+  intent "Update title metadata for the owner"
+  requires none
+  ensures none
+  effects none
+{
+  if !owner_can_manage(&video, &actor) {
+    return false;
+  }
+  video.title = title;
+  return true;
+}
+
+pub fn effective_body_limit(limits: &Limits) -> Int
+  intent "Use the minimum application or ingress body limit"
+  requires none
+  ensures none
+  effects none
+{
+  let mut max_bytes = limits.app_bytes;
+  let mut index = 0;
+  while index < limits.ingress_bytes.len() {
+    let hop = match limits.ingress_bytes.get(index) {
+      Some(value) => value + 0,
+      None => 0,
+    };
+    if hop < max_bytes {
+      max_bytes = hop;
+    }
+    index = index + 1;
+  }
+  return max_bytes;
+}
+
+fn issue_token(video: &mut Video) -> Int
+  intent "Allocate a never-reused operation or attempt token, or reject exhaustion"
+  requires none
+  ensures none
+  effects none
+{
+  if video.serial == 9223372036854775807 {
+    return 0;
+  }
+  video.serial = video.serial + 1;
+  return video.serial;
+}
+
+pub fn begin_receive(video: &mut Video, actor: &Principal, time_source: &Clock, limits: &Limits, usage: &mut Usage, declared_bytes: Int) -> Int
+  intent "Reserve a receiving slot after checking authorization and admission"
+  requires none
+  ensures none
+  effects none
+{
+  let body_limit = effective_body_limit(&limits);
+  if !owner_can_manage(&video, &actor) || time_source.now < 0 || limits.upload_time <= 0 || body_limit <= 0 || declared_bytes < 0 || declared_bytes > body_limit || usage.receiving >= limits.concurrent || usage.disk_bytes >= limits.disk_bytes || declared_bytes > limits.disk_bytes - usage.disk_bytes {
+    return 0;
+  }
+  match video.processing.clone() {
+    Processing.Draft => {}
+    _ => {
+      return 0;
+    }
+  }
+  let token = issue_token(&mut video);
+  if token == 0 {
+    return 0;
+  }
+  video.upload_attempt = token;
+  video.upload_started = time_source.now;
+  video.processing = Processing.Receiving;
+  usage.receiving = usage.receiving + 1;
+  return token;
+}
+
+fn current_receive(video: &Video, attempt: Int) -> Bool
+  intent "Only the active receive attempt can affect temporary data"
+  requires none
+  ensures none
+  effects none
+{
+  return live(&video) && attempt > 0 && attempt == video.upload_attempt;
+}
+
+fn release_receive(video: &mut Video, usage: &mut Usage, discard: Bool)
+  intent "Release a receiving slot and optionally discard its temporary data"
+  requires none
+  ensures none
+  effects none
+{
+  if discard {
+    usage.disk_bytes = usage.disk_bytes - video.temporary_bytes;
+  }
+  usage.receiving = usage.receiving - 1;
+  video.temporary_bytes = 0;
+  video.upload_attempt = 0;
+}
+
+pub fn abort_receive(video: &mut Video, usage: &mut Usage, attempt: Int) -> Bool
+  intent "Discard the matched attempt on interruption or recovery"
+  requires none
+  ensures none
+  effects none
+{
+  if !current_receive(&video, attempt) {
+    return false;
+  }
+  release_receive(&mut video, &mut usage, true);
+  video.processing = Processing.Draft;
+  return true;
+}
+
+fn within_upload_time(video: &Video, time_source: &Clock, limits: &Limits) -> Bool
+  intent "Check the active upload against the exclusive time limit"
+  requires none
+  ensures none
+  effects none
+{
+  return time_source.now >= video.upload_started && time_source.now - video.upload_started < limits.upload_time;
+}
+
+pub fn expire_receive(video: &mut Video, usage: &mut Usage, time_source: &Clock, limits: &Limits, attempt: Int) -> Bool
+  intent "Discard the matching expired receive attempt during a scan"
+  requires none
+  ensures none
+  effects none
+{
+  if within_upload_time(&video, &time_source, &limits) {
+    return false;
+  }
+  return abort_receive(&mut video, &mut usage, attempt);
+}
+
+pub fn append_receive(video: &mut Video, actor: &Principal, usage: &mut Usage, time_source: &Clock, limits: &Limits, attempt: Int, bytes: Int) -> Bool
+  intent "Charge new temporary bytes or discard the active upload on excess"
+  requires none
+  ensures none
+  effects none
+{
+  if !owner_can_manage(&video, &actor) || !current_receive(&video, attempt) || bytes <= 0 {
+    return false;
+  }
+  let body_limit = effective_body_limit(&limits);
+  if !within_upload_time(&video, &time_source, &limits) || body_limit < video.temporary_bytes || bytes > body_limit - video.temporary_bytes || limits.disk_bytes < usage.disk_bytes || bytes > limits.disk_bytes - usage.disk_bytes {
+    abort_receive(&mut video, &mut usage, attempt);
+    return false;
+  }
+  video.temporary_bytes = video.temporary_bytes + bytes;
+  usage.disk_bytes = usage.disk_bytes + bytes;
+  return true;
+}
+
+fn enqueue(video: &mut Video, generation: Int, deadline: Int)
+  intent "Record a generation and its dispatch intent together"
+  requires none
+  ensures none
+  effects none
+{
+  video.processing = Processing.Queued;
+  video.generation = generation;
+  video.processing_deadline = deadline;
+  video.dispatch_pending = true;
+  video.worker_attempt = 0;
+  video.lease_deadline = 0;
+  video.ready_generation = 0;
+}
+
+pub fn commit_receive(video: &mut Video, actor: &Principal, usage: &mut Usage, time_source: &Clock, limits: &Limits, attempt: Int, operation: Int, bytes: Int, digest: Int, processing_deadline: Int) -> Bool
+  intent "Commit an original and dispatch intent or acknowledge an identical replay"
+  requires none
+  ensures none
+  effects none
+{
+  if !owner_can_manage(&video, &actor) || operation <= 0 {
+    return false;
+  }
+  if video.upload_operation != 0 {
+    return operation == video.upload_operation && bytes == video.original_bytes && digest == video.digest;
+  }
+  if !current_receive(&video, attempt) {
+    return false;
+  }
+  if !within_upload_time(&video, &time_source, &limits) || bytes > effective_body_limit(&limits) || usage.disk_bytes > limits.disk_bytes {
+    abort_receive(&mut video, &mut usage, attempt);
+    return false;
+  }
+  if bytes <= 0 || bytes != video.temporary_bytes || digest <= 0 || processing_deadline <= time_source.now {
+    return false;
+  }
+  let generation = issue_token(&mut video);
+  if generation == 0 {
+    return false;
+  }
+  video.original_bytes = bytes;
+  video.digest = digest;
+  video.upload_operation = operation;
+  release_receive(&mut video, &mut usage, false);
+  enqueue(&mut video, generation, processing_deadline);
+  return true;
+}
+
+pub fn start_work(video: &mut Video, time_source: &Clock, video_id: Int, generation: Int, lease_deadline: Int) -> Int
+  intent "Claim queued work or replace an expired lease for the same generation"
+  requires none
+  ensures none
+  effects none
+{
+  if !live(&video) || video_id != video.id || generation != video.generation || time_source.now >= video.processing_deadline || lease_deadline <= time_source.now {
+    return 0;
+  }
+  let claimable = match video.processing.clone() {
+    Processing.Queued => true,
+    Processing.Processing => time_source.now >= video.lease_deadline,
+    _ => false,
+  };
+  if !claimable {
+    return 0;
+  }
+  let token = issue_token(&mut video);
+  if token == 0 {
+    return 0;
+  }
+  video.worker_attempt = token;
+  video.lease_deadline = lease_deadline;
+  video.dispatch_pending = false;
+  video.processing = Processing.Processing;
+  return token;
+}
+
+pub fn apply_result(video: &mut Video, time_source: &Clock, work: &Work, outcome: Outcome) -> Bool
+  intent "Atomically consume exactly one current result before both deadlines"
+  requires none
+  ensures none
+  effects none
+{
+  if !live(&video) || work.video_id != video.id || work.generation != video.generation || work.attempt <= 0 || work.attempt != video.worker_attempt || time_source.now >= video.lease_deadline || time_source.now >= video.processing_deadline {
+    return false;
+  }
+  video.worker_attempt = 0;
+  video.lease_deadline = 0;
+  video.processing = match outcome {
+    Outcome.Verified => Processing.Ready,
+    Outcome.Retry => Processing.Processing,
+    Outcome.Invalid => Processing.Failed,
+    Outcome.PermanentFailure => Processing.Failed,
+    Outcome.RetryExhausted => Processing.Failed,
+  };
+  match video.processing.clone() {
+    Processing.Ready => {
+      let generation = video.generation;
+      video.ready_generation = generation;
+      video.private_generations.push(generation);
+    }
+    _ => {}
+  }
+  return true;
+}
+
+pub fn expire_work(video: &mut Video, time_source: &Clock, generation: Int) -> Bool
+  intent "Conditionally fail the matching queued or processing generation at its deadline"
+  requires none
+  ensures none
+  effects none
+{
+  if !live(&video) || generation != video.generation || time_source.now < video.processing_deadline {
+    return false;
+  }
+  let pending = match video.processing.clone() {
+    Processing.Queued => true,
+    Processing.Processing => true,
+    _ => false,
+  };
+  if !pending {
+    return false;
+  }
+  video.processing = Processing.Failed;
+  video.dispatch_pending = false;
+  video.worker_attempt = 0;
+  video.lease_deadline = 0;
+  return true;
+}
+
+pub fn reprocess(video: &mut Video, actor: &Principal, time_source: &Clock, deadline: Int) -> Bool
+  intent "Queue a fresh generation for an operator while preserving publication"
+  requires none
+  ensures none
+  effects none
+{
+  if !live(&video) || actor.subject <= 0 || !actor.operator || deadline <= time_source.now {
+    return false;
+  }
+  let terminal = match video.processing.clone() {
+    Processing.Ready => true,
+    Processing.Failed => true,
+    _ => false,
+  };
+  if !terminal {
+    return false;
+  }
+  let generation = issue_token(&mut video);
+  if generation == 0 {
+    return false;
+  }
+  enqueue(&mut video, generation, deadline);
+  return true;
+}
+
+pub fn public_generation(video: &Video) -> Int
+  intent "Select the committed generation for the public catalog and anonymous playback"
+  requires none
+  ensures none
+  effects none
+{
+  return match video.publication.clone() {
+    Publication.Published => video.published_generation,
+    _ => 0,
+  };
+}
+
+fn has_private_generation(video: &Video, generation: Int) -> Bool
+  intent "Recognize a saved verified private generation"
+  requires none
+  ensures none
+  effects none
+{
+  let mut index = 0;
+  while index < video.private_generations.len() {
+    match video.private_generations.get(index) {
+      Some(stored) => {
+        if stored == generation {
+          return true;
+        }
+      }
+      None => {}
+    }
+    index = index + 1;
+  }
+  return false;
+}
+
+pub fn begin_publish(video: &mut Video, actor: &Principal, generation: Int) -> Int
+  intent "Record a publication or switch intent for a verified private generation"
+  requires none
+  ensures none
+  effects none
+{
+  if !owner_can_manage(&video, &actor) || generation <= 0 || !has_private_generation(&video, generation) || generation == video.published_generation || video.publication_operation != 0 {
+    return 0;
+  }
+  let allowed = match video.publication.clone() {
+    Publication.Unpublished => true,
+    Publication.Published => true,
+    _ => false,
+  };
+  if !allowed {
+    return 0;
+  }
+  let operation = issue_token(&mut video);
+  if operation == 0 {
+    return 0;
+  }
+  if public_generation(&video) == 0 {
+    video.publication = Publication.Publishing;
+  }
+  video.publication_operation = operation;
+  video.pending_generation = generation;
+  return operation;
+}
+
+pub enum Placement {
+  Installed,
+  RolledBack,
+}
+
+pub fn finish_publish(video: &mut Video, time_source: &Clock, operation: Int, placement: Placement) -> Bool
+  intent "Complete a matching placement or rollback after storage has done the work"
+  requires none
+  ensures none
+  effects none
+{
+  if operation <= 0 || operation != video.publication_operation || video.pending_generation == 0 {
+    return false;
+  }
+  match placement {
+    Placement.Installed => {
+      video.published_generation = video.pending_generation;
+      video.retained_generation = video.pending_generation;
+      if public_generation(&video) == 0 {
+        video.published_at = time_source.now;
+      }
+      video.publication = Publication.Published;
+    }
+    Placement.RolledBack => {
+      if video.published_generation == 0 {
+        video.publication = Publication.Unpublished;
+      }
+    }
+  }
+  video.pending_generation = 0;
+  video.publication_operation = 0;
+  return true;
+}
+
+pub fn begin_unpublish(video: &mut Video, actor: &Principal) -> Int
+  intent "Hide the video and record an exclusive removal intent"
+  requires none
+  ensures none
+  effects none
+{
+  if !owner_can_manage(&video, &actor) || public_generation(&video) == 0 || video.publication_operation != 0 {
+    return 0;
+  }
+  let operation = issue_token(&mut video);
+  if operation == 0 {
+    return 0;
+  }
+  video.publication_operation = operation;
+  video.publication = Publication.Unpublishing;
+  return operation;
+}
+
+pub fn finish_unpublish(video: &mut Video, operation: Int, all_copies_removed: Bool) -> Bool
+  intent "Return to unpublished only after removal of every public copy"
+  requires none
+  ensures none
+  effects none
+{
+  if !all_copies_removed || operation <= 0 || operation != video.publication_operation || video.pending_generation != 0 {
+    return false;
+  }
+  video.published_generation = 0;
+  video.published_at = 0;
+  video.publication_operation = 0;
+  video.publication = Publication.Unpublished;
+  return true;
+}
+
+pub fn delete_video(video: &mut Video, actor: &Principal, usage: &mut Usage) -> Bool
+  intent "Atomically tombstone an unpublished video, invalidate work and reclaim private data"
+  requires none
+  ensures none
+  effects none
+{
+  if !owner_can_manage(&video, &actor) {
+    return false;
+  }
+  let unpublished = match video.publication.clone() {
+    Publication.Unpublished => true,
+    _ => false,
+  };
+  if !unpublished {
+    return false;
+  }
+  if video.upload_attempt > 0 {
+    release_receive(&mut video, &mut usage, true);
+  }
+  usage.disk_bytes = usage.disk_bytes - video.original_bytes;
+  video.original_bytes = 0;
+  video.digest = 0;
+  video.upload_operation = 0;
+  video.dispatch_pending = false;
+  video.worker_attempt = 0;
+  video.lease_deadline = 0;
+  video.ready_generation = 0;
+  video.retained_generation = 0;
+  video.private_generations = List.new();
+  video.publication = Publication.Deleted;
+  return true;
+}

@@ -21,3 +21,15 @@ YouTube のような動画配信プラットフォームを提供する、Sigil 
 ## 状態
 
 計画・リポジトリ作成済み（2026-11-23 に採用決定）。実装はこれからで、着手時は ADR 起草の段から始める。依存する部品（sigix、summon-functions、herald-queue、rune-auth 等）の実装が前提になるため、着手時期は実装順の再考で決める。
+
+## 第1段の契約試験
+
+[ADR 0080](https://github.com/goodnasubi/sigil/blob/e7745a6bc3222827b4fdf44f1e06e9a86f16df6a/docs/decisions/0080-lantern-stream.md) 決定 9 の第1段を `contract.sigil` に実装している。認証済み主体と単調時計の読み取りを型付きの値として受け取り、動画レコードと容量台帳を模擬ストアとして更新する。原本・一時データはバイト数、検証済み成果物は世代参照、公開領域の配置・撤去は照合可能な操作とその完了通知で表す。複数レコードにまたがる受信枠と容量の確保、結果照合後の更新は、呼び出し側が排他的に行う境界とする。期限と等しい時刻から結果を拒否する。
+
+Linux で Sigil と C コンパイラを用意し、次を実行する。確認に使った Sigil は `goodnasubi/sigil@e7745a6bc3222827b4fdf44f1e06e9a86f16df6a`。
+
+```sh
+SIGIL=/path/to/sigil ./tests/stage1.sh
+```
+
+同じ Sigil の試験を評価器とネイティブ実行で走らせ、どちらも期待出力と完全一致すると成功する。
