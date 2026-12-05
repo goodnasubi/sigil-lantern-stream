@@ -1,0 +1,485 @@
+module tests.stage1
+  targets server
+  trust none
+
+use contract.Limits;
+use contract.Outcome;
+use contract.Placement;
+use contract.Principal;
+use contract.Processing;
+use contract.SourceFormat;
+use contract.Usage;
+use contract.Video;
+use contract.abort_receive;
+use contract.append_receive;
+use contract.apply_result;
+use contract.begin_publish;
+use contract.begin_receive;
+use contract.begin_unpublish;
+use contract.clock_snapshot;
+use contract.commit_receive;
+use contract.delete_video;
+use contract.edit;
+use contract.effective_body_limit;
+use contract.expire_receive;
+use contract.expire_work;
+use contract.finish_publish;
+use contract.finish_unpublish;
+use contract.inspect_media;
+use contract.media_limits;
+use contract.new_video;
+use contract.principal;
+use contract.public_generation;
+use contract.reprocess;
+use contract.start_work;
+use contract.storage_usage;
+use contract.upload_limits;
+use contract.work_reference;
+
+fn expect(ok: Bool, message: String) -> Int
+  intent "Report a failing contract check and count it"
+  requires none
+  ensures none
+  effects console
+{
+  if ok {
+    return 0;
+  }
+  console.log(&message);
+  return 1;
+}
+
+fn poster() -> Principal
+  intent "Mock an authenticated owner with posting rights"
+  requires none
+  ensures none
+  effects none
+{
+  return principal(1, true, false);
+}
+
+fn operator() -> Principal
+  intent "Mock an authenticated operator without posting rights"
+  requires none
+  ensures none
+  effects none
+{
+  return principal(9, false, true);
+}
+
+fn sample_limits() -> Limits
+  intent "Provide test-only bounds for all ingress hops and shared storage"
+  requires none
+  ensures none
+  effects none
+{
+  let mut hops = List.new();
+  hops.push(140);
+  hops.push(100);
+  hops.push(180);
+  return upload_limits(150, hops, 10, 1, 200);
+}
+
+fn queued_upload(video: &mut Video, usage: &mut Usage) -> Bool
+  intent "Submit a bounded upload using the same mock store for bytes and metadata"
+  requires none
+  ensures none
+  effects none
+{
+  let owner = poster();
+  let now = clock_snapshot(10);
+  let limits = sample_limits();
+  let token = begin_receive(&mut video, &owner, &now, &limits, &mut usage, 100);
+  if !append_receive(&mut video, &owner, &mut usage, &now, &limits, token, 100) {
+    return false;
+  }
+  return commit_receive(&mut video, &owner, &mut usage, &now, &limits, token, 45, 100, 9, 60);
+}
+
+fn intake() -> Int
+  intent "Verify shared quotas, cleanup, receive identity and idempotent commit"
+  requires none
+  ensures none
+  effects console
+{
+  let owner = poster();
+  let other = principal(2, true, false);
+  let revoked = principal(1, false, false);
+  let anonymous = principal(0, true, false);
+  let mut failures = 0;
+  match new_video(12, &anonymous) {
+    Some(video) => {
+      failures = failures + expect(false, "anonymous draft");
+    }
+    None => {}
+  }
+  match new_video(12, &revoked) {
+    Some(video) => {
+      failures = failures + expect(false, "unauthorized draft");
+    }
+    None => {}
+  }
+  return match new_video(12, &owner) {
+    Some(video) => failures + intake_video(video, &other, &revoked),
+    None => failures + expect(false, "create draft"),
+  };
+}
+
+fn intake_video(video: Video, other: &Principal, revoked: &Principal) -> Int
+  intent "Exercise intake against a draft and shared capacity"
+  requires none
+  ensures none
+  effects console
+{
+  let mut sample = video;
+  let owner = poster();
+  let mut limits = sample_limits();
+  let mut usage = storage_usage(30);
+  let now = clock_snapshot(10);
+  let expired = clock_snapshot(20);
+  let mut failures = 0;
+  failures = failures + expect(effective_body_limit(&limits) == 100, "ingress minimum");
+  limits.app_bytes = 90;
+  failures = failures + expect(effective_body_limit(&limits) == 90, "application minimum");
+  limits.app_bytes = 150;
+  failures = failures + expect(!edit(&mut sample, &other, "wrong owner"), "owner required for edits");
+  failures = failures + expect(!edit(&mut sample, &revoked, "revoked"), "posting rights required for edits");
+  failures = failures + expect(edit(&mut sample, &owner, "title"), "owner edit");
+  failures = failures + expect(begin_receive(&mut sample, &other, &now, &limits, &mut usage, 1) == 0, "owner required for upload");
+  failures = failures + expect(begin_receive(&mut sample, &revoked, &now, &limits, &mut usage, 1) == 0, "posting rights required for upload");
+  failures = failures + expect(begin_receive(&mut sample, &owner, &now, &limits, &mut usage, 101) == 0, "declared body too large");
+
+  let first = begin_receive(&mut sample, &owner, &now, &limits, &mut usage, 100);
+  failures = failures + expect(first > 0 && usage.receiving == 1, "draft to receiving");
+  match new_video(13, &owner) {
+    Some(other_video) => {
+      let mut second_video = other_video;
+      failures = failures + expect(begin_receive(&mut second_video, &owner, &now, &limits, &mut usage, 1) == 0, "shared concurrent limit");
+    }
+    None => {
+      failures = failures + expect(false, "second draft");
+    }
+  }
+  failures = failures + expect(append_receive(&mut sample, &owner, &mut usage, &now, &limits, first, 100), "body at maximum");
+  failures = failures + expect(!append_receive(&mut sample, &owner, &mut usage, &now, &limits, first, 1), "streamed body overflow");
+  failures = failures + expect(usage.disk_bytes == 30 && usage.receiving == 0 && sample.temporary_bytes == 0, "discard on body overflow");
+
+  limits.disk_bytes = 80;
+  failures = failures + expect(begin_receive(&mut sample, &owner, &now, &limits, &mut usage, 51) == 0, "declared disk overflow");
+  let disk_attempt = begin_receive(&mut sample, &owner, &now, &limits, &mut usage, 0);
+  failures = failures + expect(disk_attempt > first, "fresh token after body overflow");
+  failures = failures + expect(!abort_receive(&mut sample, &mut usage, first), "stale receive recovery");
+  failures = failures + expect(append_receive(&mut sample, &owner, &mut usage, &now, &limits, disk_attempt, 50), "disk at maximum");
+  failures = failures + expect(!append_receive(&mut sample, &owner, &mut usage, &now, &limits, disk_attempt, 1), "streamed disk overflow");
+  failures = failures + expect(usage.disk_bytes == 30 && usage.receiving == 0 && sample.temporary_bytes == 0, "discard on disk overflow");
+  limits.disk_bytes = 200;
+
+  let timed = begin_receive(&mut sample, &owner, &now, &limits, &mut usage, 0);
+  failures = failures + expect(append_receive(&mut sample, &owner, &mut usage, &now, &limits, timed, 9), "receive before deadline");
+  failures = failures + expect(!expire_receive(&mut sample, &mut usage, &now, &limits, timed), "early receive scan");
+  failures = failures + expect(expire_receive(&mut sample, &mut usage, &expired, &limits, timed), "recover elapsed receive");
+  let interrupted = begin_receive(&mut sample, &owner, &expired, &limits, &mut usage, 15);
+  failures = failures + expect(append_receive(&mut sample, &owner, &mut usage, &expired, &limits, interrupted, 15), "buffer interrupted receive");
+  failures = failures + expect(abort_receive(&mut sample, &mut usage, interrupted), "receiving to draft on interruption");
+  failures = failures + expect(usage.disk_bytes == 30 && usage.receiving == 0, "discard expired and interrupted bytes");
+
+  let final_attempt = begin_receive(&mut sample, &owner, &expired, &limits, &mut usage, 100);
+  failures = failures + expect(!append_receive(&mut sample, &other, &mut usage, &expired, &limits, final_attempt, 100), "owner required for append");
+  failures = failures + expect(append_receive(&mut sample, &owner, &mut usage, &expired, &limits, final_attempt, 100), "full resend");
+  failures = failures + expect(!commit_receive(&mut sample, &other, &mut usage, &expired, &limits, final_attempt, 45, 100, 9, 60), "owner required for commit");
+  failures = failures + expect(commit_receive(&mut sample, &owner, &mut usage, &expired, &limits, final_attempt, 45, 100, 9, 60), "receiving to queued");
+  failures = failures + expect(sample.dispatch_pending && sample.original_bytes == 100 && sample.temporary_bytes == 0 && usage.disk_bytes == 130 && usage.receiving == 0, "original and dispatch committed together");
+  let generation = sample.generation;
+  failures = failures + expect(commit_receive(&mut sample, &owner, &mut usage, &expired, &limits, final_attempt, 45, 100, 9, 60), "ack lost: identical upload replay");
+  failures = failures + expect(!commit_receive(&mut sample, &owner, &mut usage, &expired, &limits, final_attempt, 45, 100, 8, 60), "conflicting upload replay");
+  failures = failures + expect(!commit_receive(&mut sample, &owner, &mut usage, &expired, &limits, final_attempt, 46, 100, 9, 60), "different upload operation");
+  failures = failures + expect(sample.generation == generation && usage.disk_bytes == 130, "upload replay keeps generation and budget");
+  return failures;
+}
+
+fn is_verified(outcome: Outcome) -> Bool
+  intent "Recognize accepted media facts"
+  requires none
+  ensures none
+  effects none
+{
+  return match outcome {
+    Outcome.Verified => true,
+    _ => false,
+  };
+}
+
+fn media() -> Int
+  intent "Verify the source allowlist and the inspected media and response bounds"
+  requires none
+  ensures none
+  effects console
+{
+  let limits = media_limits(25, 1280, 720, 4096);
+  let mut failures = 0;
+  failures = failures + expect(is_verified(inspect_media(&limits, SourceFormat.Mp4H264Aac, 25, 1280, 720, 4096, true)), "accept source and response at limits");
+  failures = failures + expect(is_verified(inspect_media(&limits, SourceFormat.Mp4H264Silent, 20, 640, 360, 1000, true)), "accept silent H.264 MP4");
+  failures = failures + expect(!is_verified(inspect_media(&limits, SourceFormat.Unsupported, 20, 640, 360, 1000, true)), "reject unsupported source");
+  failures = failures + expect(!is_verified(inspect_media(&limits, SourceFormat.Mp4H264Aac, 26, 1280, 720, 4096, true)), "reject source duration limit");
+  failures = failures + expect(!is_verified(inspect_media(&limits, SourceFormat.Mp4H264Aac, 25, 1281, 720, 4096, true)), "reject source resolution limit");
+  failures = failures + expect(!is_verified(inspect_media(&limits, SourceFormat.Mp4H264Aac, 25, 1280, 720, 4097, true)), "reject response size above limit");
+  failures = failures + expect(!is_verified(inspect_media(&limits, SourceFormat.Mp4H264Aac, 25, 1280, 720, 4096, false)), "reject invalid manifest MIME");
+  return failures;
+}
+
+fn conversion() -> Int
+  intent "Verify claim, retry, result identity, deadlines and terminal failure paths"
+  requires none
+  ensures none
+  effects console
+{
+  let owner = poster();
+  return match new_video(23, &owner) {
+    Some(video) => conversion_video(video),
+    None => expect(false, "create conversion draft"),
+  };
+}
+
+fn conversion_video(video: Video) -> Int
+  intent "Apply worker results to the current saved video and reread its state"
+  requires none
+  ensures none
+  effects console
+{
+  let mut sample = video;
+  let owner = poster();
+  let ops = operator();
+  let mut usage = storage_usage(0);
+  let now = clock_snapshot(20);
+  let deadline = clock_snapshot(60);
+  let mut failures = expect(queued_upload(&mut sample, &mut usage), "queue conversion");
+  let generation = sample.generation;
+  failures = failures + expect(start_work(&mut sample, &now, 24, generation, 40) == 0, "wrong claim video");
+  failures = failures + expect(start_work(&mut sample, &now, 23, generation + 1, 40) == 0, "wrong claim generation");
+  failures = failures + expect(!expire_work(&mut sample, &now, generation), "no early processing expiration");
+  let attempt = start_work(&mut sample, &now, 23, generation, 40);
+  failures = failures + expect(attempt > 0 && !sample.dispatch_pending, "queued to processing");
+  failures = failures + expect(start_work(&mut sample, &now, 23, generation, 50) == 0, "duplicate claim during lease");
+
+  let good = work_reference(23, generation, attempt);
+  let wrong_video = work_reference(24, generation, attempt);
+  let wrong_generation = work_reference(23, generation + 1, attempt);
+  let wrong_attempt = work_reference(23, generation, attempt + 1);
+  failures = failures + expect(!apply_result(&mut sample, &now, &wrong_video, Outcome.Verified), "reject wrong result video");
+  failures = failures + expect(!apply_result(&mut sample, &now, &wrong_generation, Outcome.Verified), "reject wrong result generation");
+  failures = failures + expect(!apply_result(&mut sample, &now, &wrong_attempt, Outcome.Verified), "reject wrong result attempt");
+  let lease_end = clock_snapshot(40);
+  failures = failures + expect(!apply_result(&mut sample, &lease_end, &good, Outcome.Verified), "reject result at lease deadline");
+  let retry = start_work(&mut sample, &lease_end, 23, generation, 55);
+  let transient = work_reference(23, generation, retry);
+  failures = failures + expect(retry > attempt, "claim expired lease with new attempt");
+  failures = failures + expect(!apply_result(&mut sample, &lease_end, &good, Outcome.Verified), "reject superseded attempt");
+  failures = failures + expect(apply_result(&mut sample, &lease_end, &transient, Outcome.Retry), "transient failure remains processing");
+  failures = failures + expect(!apply_result(&mut sample, &lease_end, &transient, Outcome.Verified), "transient failure consumes attempt");
+  let last = start_work(&mut sample, &lease_end, 23, generation, 70);
+  let result_ref = work_reference(23, generation, last);
+  failures = failures + expect(!apply_result(&mut sample, &deadline, &result_ref, Outcome.Verified), "reject result at processing deadline despite live lease");
+  failures = failures + expect(!expire_work(&mut sample, &deadline, generation + 1), "stale deadline scan");
+  failures = failures + expect(expire_work(&mut sample, &deadline, generation), "processing to failed on deadline");
+  failures = failures + expect(is_failed(&sample), "processing deadline saves failed");
+  failures = failures + expect(!apply_result(&mut sample, &deadline, &result_ref, Outcome.Verified), "reject result after expired processing");
+
+  failures = failures + expect(!reprocess(&mut sample, &owner, &deadline, 90), "operator required to reprocess");
+  failures = failures + expect(reprocess(&mut sample, &ops, &deadline, 90), "reprocess queues a new generation");
+  let second = sample.generation;
+  failures = failures + expect(second > generation && sample.dispatch_pending, "new generation and outbox");
+  failures = failures + expect(!apply_result(&mut sample, &deadline, &result_ref, Outcome.Verified), "reject old generation after reprocessing");
+  let queued_deadline = clock_snapshot(90);
+  failures = failures + expect(start_work(&mut sample, &queued_deadline, 23, second, 100) == 0, "reject claim at processing deadline");
+  failures = failures + expect(expire_work(&mut sample, &queued_deadline, second), "queued to failed on deadline");
+  failures = failures + expect(is_failed(&sample) && !sample.dispatch_pending, "queued expiration saves failed and clears outbox");
+
+  failures = failures + expect(check_failure(&mut sample, Outcome.PermanentFailure), "processing to failed on permanent failure");
+  failures = failures + expect(check_failure(&mut sample, Outcome.RetryExhausted), "processing to failed on retry exhaustion");
+  let limits = media_limits(25, 1280, 720, 4096);
+  let invalid_output = inspect_media(&limits, SourceFormat.Mp4H264Aac, 25, 1280, 720, 4097, true);
+  failures = failures + expect(check_failure(&mut sample, invalid_output), "processing to failed on artifact validation failure");
+  return failures;
+}
+
+fn is_failed(video: &Video) -> Bool
+  intent "Inspect the processing state after terminal failure"
+  requires none
+  ensures none
+  effects none
+{
+  return match video.processing.clone() {
+    Processing.Failed => true,
+    _ => false,
+  };
+}
+
+fn check_failure(video: &mut Video, outcome: Outcome) -> Bool
+  intent "Reprocess and verify the requested terminal worker outcome"
+  requires none
+  ensures none
+  effects none
+{
+  let ops = operator();
+  let now = clock_snapshot(91);
+  if !reprocess(&mut video, &ops, &now, 120) {
+    return false;
+  }
+  let generation = video.generation;
+  let id = video.id;
+  let attempt = start_work(&mut video, &now, id, generation, 100);
+  let result_ref = work_reference(id, generation, attempt);
+  return apply_result(&mut video, &now, &result_ref, outcome) && is_failed(&video) && video.ready_generation == 0 && public_generation(&video) == 0;
+}
+
+fn publication() -> Int
+  intent "Verify placement, rollback, switching, removal, republication and deletion"
+  requires none
+  ensures none
+  effects console
+{
+  let owner = poster();
+  return match new_video(34, &owner) {
+    Some(video) => publication_video(video),
+    None => expect(false, "create publication draft"),
+  };
+}
+
+fn publication_video(video: Video) -> Int
+  intent "Use typed storage acknowledgements to complete publication intents"
+  requires none
+  ensures none
+  effects console
+{
+  let mut sample = video;
+  let owner = poster();
+  let other = principal(2, true, false);
+  let revoked = principal(1, false, false);
+  let ops = operator();
+  let now = clock_snapshot(20);
+  let mut usage = storage_usage(0);
+  let mut failures = expect(queued_upload(&mut sample, &mut usage), "queue publication source");
+  let first = sample.generation;
+  failures = failures + expect(begin_publish(&mut sample, &owner, first) == 0, "queued generation cannot publish");
+  let attempt = start_work(&mut sample, &now, 34, first, 40);
+  failures = failures + expect(begin_publish(&mut sample, &owner, first) == 0, "processing generation cannot publish");
+  let work = work_reference(34, first, attempt);
+  let media_policy = media_limits(25, 1280, 720, 4096);
+  let verified = inspect_media(&media_policy, SourceFormat.Mp4H264Aac, 25, 1280, 720, 4096, true);
+  failures = failures + expect(apply_result(&mut sample, &now, &work, verified), "processing to ready");
+  failures = failures + expect(!apply_result(&mut sample, &now, &work, Outcome.Invalid), "reject duplicate terminal result");
+  failures = failures + expect(sample.ready_generation == first && public_generation(&sample) == 0, "ready remains private");
+  let publish_by_other_rejected = begin_publish(&mut sample, &other, first) == 0;
+  failures = failures + expect(publish_by_other_rejected && begin_publish(&mut sample, &revoked, first) == 0, "owner and posting permission required to publish");
+
+  let failed = begin_publish(&mut sample, &owner, first);
+  failures = failures + expect(failed > 0 && public_generation(&sample) == 0, "unpublished to hidden publishing");
+  failures = failures + expect(!delete_video(&mut sample, &owner, &mut usage), "reject delete during publishing");
+  failures = failures + expect(begin_unpublish(&mut sample, &owner) == 0, "reject unpublish during publishing");
+  failures = failures + expect(finish_publish(&mut sample, &now, failed, Placement.RolledBack), "placement rollback returns to unpublished");
+  let pending = begin_publish(&mut sample, &owner, first);
+  failures = failures + expect(pending > failed, "publish again after rollback");
+  failures = failures + expect(!finish_publish(&mut sample, &now, failed, Placement.Installed), "reject old placement ack");
+  failures = failures + expect(finish_publish(&mut sample, &now, pending, Placement.Installed), "publishing to published");
+  failures = failures + expect(public_generation(&sample) == first && sample.published_at == 20, "published catalog and playback point at installed generation");
+  failures = failures + expect(!delete_video(&mut sample, &owner, &mut usage), "reject direct delete from published");
+  let unpublish_by_other_rejected = begin_unpublish(&mut sample, &other) == 0;
+  failures = failures + expect(unpublish_by_other_rejected && begin_unpublish(&mut sample, &revoked) == 0, "owner and posting permission required to stop publication");
+
+  let later = clock_snapshot(30);
+  failures = failures + expect(reprocess(&mut sample, &ops, &later, 60), "reprocess while published");
+  let replacement = sample.generation;
+  failures = failures + expect(public_generation(&sample) == first, "queued replacement keeps old publication");
+  let replacement_attempt = start_work(&mut sample, &later, 34, replacement, 50);
+  let replacement_work = work_reference(34, replacement, replacement_attempt);
+  failures = failures + expect(apply_result(&mut sample, &later, &replacement_work, Outcome.Verified), "replacement ready");
+  failures = failures + expect(public_generation(&sample) == first, "ready replacement does not auto-publish");
+  let switch_failed = begin_publish(&mut sample, &owner, replacement);
+  failures = failures + expect(switch_failed > 0 && public_generation(&sample) == first, "switch intent keeps old publication");
+  failures = failures + expect(begin_unpublish(&mut sample, &owner) == 0, "remove serializes with switch");
+  let switch_rolled_back = finish_publish(&mut sample, &later, switch_failed, Placement.RolledBack);
+  failures = failures + expect(switch_rolled_back && public_generation(&sample) == first, "failed switch preserves old generation");
+  let switch = begin_publish(&mut sample, &owner, replacement);
+  let switch_installed = finish_publish(&mut sample, &later, switch, Placement.Installed);
+  failures = failures + expect(switch_installed && public_generation(&sample) == replacement && sample.published_at == 20, "installed switch commits only the new generation");
+  let removal = begin_unpublish(&mut sample, &owner);
+  failures = failures + expect(removal > 0 && public_generation(&sample) == 0, "published to hidden unpublishing");
+  failures = failures + expect(!delete_video(&mut sample, &owner, &mut usage), "reject delete during removal");
+  failures = failures + expect(begin_publish(&mut sample, &owner, replacement) == 0, "reject publish during removal");
+  failures = failures + expect(!finish_unpublish(&mut sample, removal, false), "wait for all copies to be removed");
+  failures = failures + expect(finish_unpublish(&mut sample, removal, true), "unpublishing to unpublished");
+  failures = failures + expect(sample.retained_generation == replacement && sample.original_bytes == 100, "unpublish retains private assets");
+  let third_clock = clock_snapshot(35);
+  failures = failures + expect(reprocess(&mut sample, &ops, &third_clock, 70), "new generation after unpublish");
+  failures = failures + expect(sample.ready_generation == 0, "new generation starts unverified");
+  let republish = begin_publish(&mut sample, &owner, replacement);
+  failures = failures + expect(finish_publish(&mut sample, &third_clock, republish, Placement.Installed), "republish without reconversion");
+
+  let final_removal = begin_unpublish(&mut sample, &owner);
+  failures = failures + expect(finish_unpublish(&mut sample, final_removal, true), "unpublish before deletion");
+  let delete_by_other_rejected = !delete_video(&mut sample, &other, &mut usage);
+  failures = failures + expect(delete_by_other_rejected && !delete_video(&mut sample, &revoked, &mut usage), "owner and posting permission required for deletion");
+  failures = failures + expect(delete_video(&mut sample, &owner, &mut usage), "unpublished to deleted");
+  failures = failures + expect(usage.disk_bytes == 0 && sample.original_bytes == 0 && sample.ready_generation == 0 && sample.retained_generation == 0 && sample.private_generations.len() == 0, "deletion reclaims private assets");
+  let deleted_edit_rejected = !edit(&mut sample, &owner, "after delete");
+  failures = failures + expect(deleted_edit_rejected && !delete_video(&mut sample, &owner, &mut usage), "deletion is terminal");
+  return failures;
+}
+
+fn deletion() -> Int
+  intent "Invalidate in-flight receive and worker attempts on deletion"
+  requires none
+  ensures none
+  effects console
+{
+  let owner = poster();
+  let now = clock_snapshot(20);
+  let limits = sample_limits();
+  let mut usage = storage_usage(13);
+  let mut failures = 0;
+  match new_video(45, &owner) {
+    Some(video) => {
+      let mut sample = video;
+      let upload = begin_receive(&mut sample, &owner, &now, &limits, &mut usage, 10);
+      failures = failures + expect(append_receive(&mut sample, &owner, &mut usage, &now, &limits, upload, 10), "temporary data before delete");
+      failures = failures + expect(delete_video(&mut sample, &owner, &mut usage), "delete while receiving");
+      failures = failures + expect(usage.receiving == 0 && usage.disk_bytes == 13 && sample.temporary_bytes == 0, "delete releases upload capacity");
+      failures = failures + expect(!append_receive(&mut sample, &owner, &mut usage, &now, &limits, upload, 1), "late append after delete");
+      failures = failures + expect(!commit_receive(&mut sample, &owner, &mut usage, &now, &limits, upload, 45, 10, 9, 60), "late commit after delete");
+      failures = failures + expect(!abort_receive(&mut sample, &mut usage, upload), "late cleanup after delete");
+    }
+    None => {
+      failures = failures + expect(false, "create receive deletion draft");
+    }
+  }
+  match new_video(46, &owner) {
+    Some(video) => {
+      let mut sample = video;
+      failures = failures + expect(queued_upload(&mut sample, &mut usage), "queue deletion source");
+      let generation = sample.generation;
+      let attempt = start_work(&mut sample, &now, 46, generation, 40);
+      let work = work_reference(46, generation, attempt);
+      let deleted = delete_video(&mut sample, &owner, &mut usage);
+      failures = failures + expect(attempt > 0 && deleted, "delete while processing");
+      failures = failures + expect(usage.disk_bytes == 13 && sample.worker_attempt == 0, "delete invalidates worker and reclaims original");
+      failures = failures + expect(!apply_result(&mut sample, &now, &work, Outcome.Verified), "reject late worker result after delete");
+      failures = failures + expect(start_work(&mut sample, &now, 46, generation, 40) == 0, "reject redispatch after delete");
+    }
+    None => {
+      failures = failures + expect(false, "create worker deletion draft");
+    }
+  }
+  return failures;
+}
+
+fn main()
+  intent "Run the same mock-dependency contract suite on both backends"
+  requires none
+  ensures none
+  effects console
+{
+  let failures = intake() + media() + conversion() + publication() + deletion();
+  if failures == 0 {
+    console.log(&"stage1 ok");
+  }
+}
