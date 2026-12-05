@@ -1,0 +1,259 @@
+module toro_upload
+  targets server
+  trust none
+
+use contract.Processing;
+use contract.Publication;
+use db.database.Database;
+use db.database.sync_dir_path;
+use db.error.DbError;
+use rune_auth.hex;
+use toro_store.Video;
+use toro_store.finish_input;
+use toro_store.get_input;
+use toro_store.get_video;
+use toro_store.insert_video;
+use toro_store.new_draft;
+use toro_store.next_receiving;
+use toro_store.queued_input;
+use toro_store.update_video;
+
+pub struct Uploads {
+  root: Path,
+  body_limit: Int,
+  time_ms: Int,
+  disk_limit: Int,
+  used: Int,
+}
+
+pub struct Receive {
+  video: Video,
+  operation: Bytes,
+  size: Int,
+  replay: Bool,
+}
+
+pub enum Admission {
+  Accepted(Receive),
+  Missing,
+  Conflict,
+  TooLarge,
+  NoSpace,
+}
+
+pub fn uploads(root: Path, body_limit: Int, time_ms: Int, disk_limit: Int, used: Int) -> Uploads
+  intent "Configure the private receiving area and its payload budgets"
+  requires none
+  ensures none
+  effects none
+{
+  return Uploads { root: root, body_limit: body_limit, time_ms: time_ms, disk_limit: disk_limit, used: used };
+}
+
+pub fn make_draft(database: &mut Database, owner: &Bytes, title: String, description: String, now: Int) -> Result<Video, DbError>
+  intent "Allocate a random immutable video ID and insert the draft"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let id = random.bytes(16).ok_or(DbError.Io("No random video ID"))?;
+  let video = new_draft(id, owner.clone(), title, description, now);
+  let _ = insert_video(&mut database, &video)?;
+  return Ok(video);
+}
+
+pub fn owned_video(database: &mut Database, id: &Bytes, owner: &Bytes) -> Result<Option<Video>, DbError>
+  intent "Match a live video to the immutable authenticated account ID"
+  requires none
+  ensures none
+  effects fs
+{
+  let candidate = get_video(&mut database, &id)?;
+  if candidate.is_none() {
+    return Ok(None);
+  }
+  let video = candidate.ok_or(DbError.Corrupt("Missing video"))?;
+  if video.publication == Publication.Deleted || video.owner != owner.clone() {
+    return Ok(None);
+  }
+  return Ok(Some(video));
+}
+
+pub fn admit(database: &mut Database, config: &Uploads, id: &Bytes, owner: &Bytes, operation: Bytes, size: Int, now: Int, wall: Int) -> Result<Admission, DbError>
+  intent "Record a new receiving attempt before consuming the request body"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let candidate = owned_video(&mut database, &id, &owner)?;
+  if candidate.is_none() {
+    return Ok(Admission.Missing);
+  }
+  let mut video = candidate.ok_or(DbError.Corrupt("Missing video"))?;
+  if size < 1 || size > config.body_limit {
+    return Ok(Admission.TooLarge);
+  }
+  match get_input(&mut database, &id)? {
+    Some(input) => {
+      if input.operation != operation || input.size != size {
+        return Ok(Admission.Conflict);
+      }
+      return Ok(Admission.Accepted(Receive { video: video, operation: operation, size: size, replay: true }));
+    }
+    None => {}
+  }
+  if video.processing != Processing.Draft || video.publication != Publication.Unpublished {
+    return Ok(Admission.Conflict);
+  }
+  if size > config.disk_limit - config.used {
+    return Ok(Admission.NoSpace);
+  }
+  video.processing = Processing.Receiving;
+  video.attempt = random.bytes(16).ok_or(DbError.Io("No random receive attempt ID"))?;
+  video.receive_deadline = now + config.time_ms;
+  video.updated_at = wall;
+  let _ = update_video(&mut database, &video)?;
+  return Ok(Admission.Accepted(Receive { video: video, operation: operation, size: size, replay: false }));
+}
+
+fn file_name(video: &Video, suffix: &String) -> String
+  intent "Use only internally allocated fixed-length identifiers in private paths"
+  requires none
+  ensures none
+  effects none
+{
+  let mut name = hex(&video.id);
+  name.push(45);
+  name.extend(&hex(&video.attempt));
+  name.extend(&suffix.as_bytes());
+  return name.to_string_utf8().unwrap_or("");
+}
+
+pub fn temporary(config: &Uploads, receiving: &Receive) -> Path
+  intent "Derive a private temporary path for this attempt"
+  requires none
+  ensures none
+  effects none
+{
+  return config.root.join(&file_name(&receiving.video, &".part"));
+}
+
+fn remove_optional(path: &Path) -> Result<Bool, DbError>
+  intent "Remove abandoned content, accepting an earlier successful removal"
+  requires none
+  ensures none
+  effects fs
+{
+  return match fs.remove_file(&path) {
+    Ok(_) => Ok(true),
+    Err(IoError.NotFound(_)) => Ok(true),
+    Err(_) => Err(DbError.Io("Failed to remove private receive file")),
+  };
+}
+
+pub fn recover_attempt(database: &mut Database, config: &Uploads, record: &Video, wall: Int) -> Result<Bool, DbError>
+  intent "Reclaim only the current receiving attempt, including originals renamed before DB commit"
+  requires none
+  ensures none
+  effects fs
+{
+  let candidate = get_video(&mut database, &record.id)?;
+  if candidate.is_none() {
+    return Ok(false);
+  }
+  let mut video = candidate.ok_or(DbError.Corrupt("Missing video"))?;
+  if video.processing != Processing.Receiving || video.attempt != record.attempt || video.publication == Publication.Deleted {
+    return Ok(false);
+  }
+  let _ = remove_optional(&config.root.join(&file_name(&video, &".part")))?;
+  let _ = remove_optional(&config.root.join(&file_name(&video, &".mp4")))?;
+  let _ = sync_dir_path(&config.root)?;
+  video.processing = Processing.Draft;
+  video.attempt = Bytes.new();
+  video.receive_deadline = 0;
+  video.updated_at = wall;
+  return update_video(&mut database, &video);
+}
+
+pub fn recover(database: &mut Database, config: &Uploads, cutoff: Int, wall: Int) -> Result<Bool, DbError>
+  intent "Apply the same attempt-checked recovery at startup and on periodic expiry"
+  requires none
+  ensures none
+  effects fs
+{
+  if cutoff < 1 {
+    return Ok(true);
+  }
+  while true {
+    match next_receiving(&mut database, cutoff)? {
+      Some(video) => {
+        if video.publication == Publication.Deleted {
+          let mut deleted = video;
+          deleted.receive_deadline = 0;
+          if !update_video(&mut database, &deleted)? {
+            return Err(DbError.Corrupt("Could not clear deleted receive deadline"));
+          }
+        } else if !recover_attempt(&mut database, &config, &video, wall)? {
+          return Err(DbError.Corrupt("Invalid receiving index entry"));
+        }
+      }
+      None => {
+        return Ok(true);
+      }
+    }
+  }
+  return Ok(true);
+}
+
+pub fn move_original(config: &Uploads, receiving: &Receive, file: File) -> Result<String, DbError>
+  intent "Durably rename a complete temporary upload to the attempt's private immutable original"
+  requires none
+  ensures none
+  effects fs
+{
+  let synced = file.sync_all();
+  let closed = file.close();
+  if synced.is_err() || closed.is_err() {
+    return Err(DbError.Io("Could not sync upload"));
+  }
+  let original = file_name(&receiving.video, &".mp4");
+  let _ = fs.rename(&temporary(&config, &receiving), &config.root.join(&original)).map_err(|error| DbError.Io("Could not rename upload"))?;
+  let _ = sync_dir_path(&config.root)?;
+  return Ok(original);
+}
+
+pub fn commit_original(database: &mut Database, config: &mut Uploads, receiving: &Receive, original: String, digest: Bytes, now: Int, wall: Int) -> Result<Bool, DbError>
+  intent "Commit the input only for the unexpired current attempt"
+  requires none
+  ensures none
+  effects fs
+{
+  let candidate = get_video(&mut database, &receiving.video.id)?;
+  if candidate.is_none() {
+    return Ok(false);
+  }
+  let mut video = candidate.ok_or(DbError.Corrupt("Missing video"))?;
+  if video.processing != Processing.Receiving || video.publication != Publication.Unpublished || video.attempt != receiving.video.attempt || now >= video.receive_deadline {
+    return Ok(false);
+  }
+  video.processing = Processing.Queued;
+  video.attempt = Bytes.new();
+  video.receive_deadline = 0;
+  video.updated_at = wall;
+  let input = queued_input(video.id.clone(), receiving.operation.clone(), original, receiving.size, digest);
+  let _ = finish_input(&mut database, &video, &input)?;
+  config.used = config.used + input.size;
+  return Ok(true);
+}
+
+pub fn same_upload(database: &mut Database, receiving: &Receive, digest: &Bytes) -> Result<Bool, DbError>
+  intent "Compare the replay with the durable operation, size and SHA-256"
+  requires none
+  ensures none
+  effects fs
+{
+  return match get_input(&mut database, &receiving.video.id)? {
+    Some(input) => Ok(input.operation == receiving.operation && input.size == receiving.size && input.digest == digest.clone()),
+    None => Ok(false),
+  };
+}
