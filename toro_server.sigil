@@ -38,6 +38,7 @@ use toro_catalog.quoted;
 use toro_catalog.video_json;
 use toro_conversion.command;
 use toro_conversion.expire_batch;
+use toro_conversion.new_conversion_scan;
 use toro_conversion.worker_response;
 use toro_hls.Delivery;
 use toro_hls.delivery_config;
@@ -732,7 +733,7 @@ fn serve(listener: &TcpListener, worker: &Option<TcpListener>, service: &mut Ser
   if parser_limit < 4096 {
     parser_limit = 4096;
   }
-  let mut conversion_cursor = Bytes.new();
+  let mut conversion_scan = new_conversion_scan();
   let mut publication_cursor = Bytes.new();
   let mut next_scan = 0;
   while true {
@@ -740,7 +741,7 @@ fn serve(listener: &TcpListener, worker: &Option<TcpListener>, service: &mut Ser
     if monotonic >= next_scan {
       let now = now_unix().ok_or(DbError.Io("Wall clock unavailable"))?;
       let _ = recover(&mut service.database, &service.upload, monotonic, now)?;
-      conversion_cursor = expire_batch(&mut service.database, &conversion_cursor, now, service.upload.work_seconds, &service.observer)?;
+      conversion_scan = expire_batch(&mut service.database, &conversion_scan, now, service.upload.work_seconds, &service.observer)?;
       if service.delivery.limit > 0 {
         match reconcile_delivery(&mut service.database, &service.delivery, &publication_cursor, now, false) {
           Ok(next_cursor) => {
@@ -948,12 +949,12 @@ fn run() -> Result<Bool, String>
     return Err("Invalid TORO_ARGUS_PORT");
   }
   let obs = observer(argus_port, 256);
-  let mut conversion_cursor = Bytes.new();
+  let mut conversion_scan = new_conversion_scan();
   let mut reconciling = true;
   while reconciling {
-    conversion_cursor = expire_batch(&mut database, &conversion_cursor, wall, work_seconds, &obs).map_err(|error| "Could not reconcile conversions")?;
+    conversion_scan = expire_batch(&mut database, &conversion_scan, wall, work_seconds, &obs).map_err(|error| "Could not reconcile conversions")?;
     let _ = checkpoint_if_needed(&mut database).map_err(|error| "Could not checkpoint conversion recovery")?;
-    reconciling = conversion_cursor.byte_len() != 0;
+    reconciling = conversion_scan.cursor.byte_len() != 0;
   }
   let response_limit = env.get(&"TORO_HLS_RESPONSE_BYTES").unwrap_or("0").parse_int().unwrap_or(-1);
   let grace = env.get(&"TORO_HLS_GRACE_SECONDS").unwrap_or("60").parse_int().unwrap_or(-1);

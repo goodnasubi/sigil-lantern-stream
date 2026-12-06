@@ -90,16 +90,33 @@ fn input_at(inputs: &List<Input>, i: Int) -> Result<Input, DbError>
   };
 }
 
-pub fn expire_batch(database: &mut Database, after: &Bytes, wall: Int, work_seconds: Int, observer: &Observer) -> Result<Bytes, DbError>
-  intent "Initialize legacy deadlines and reclaim expired work even when Herald is unavailable"
+pub struct ConversionScan {
+  cursor: Bytes,
+  active_count: Int,
+}
+
+pub fn new_conversion_scan() -> ConversionScan
+  intent "Start a full-table conversion expiration and backlog scan from the beginning"
+  requires none
+  ensures none
+  effects none
+{
+  return ConversionScan { cursor: Bytes.new(), active_count: 0 };
+}
+
+pub fn expire_batch(database: &mut Database, scan: &ConversionScan, wall: Int, work_seconds: Int, observer: &Observer) -> Result<ConversionScan, DbError>
+  intent "Initialize legacy deadlines, reclaim expired work, and publish full-scan backlog on wrap-around"
   requires none
   ensures none
   effects fs, task.share, task.suspend
 {
-  let inputs = input_batch(&mut database, &after)?;
+  let inputs = input_batch(&mut database, &scan.cursor)?;
   let mut i = 0;
   let mut cursor = Bytes.new();
-  let mut active_count = 0;
+  let mut running = scan.active_count;
+  if scan.cursor.byte_len() == 0 {
+    running = 0;
+  }
   while i < inputs.len() {
     let input = input_at(&inputs, i)?;
     cursor = input.id.clone();
@@ -112,7 +129,7 @@ pub fn expire_batch(database: &mut Database, after: &Bytes, wall: Int, work_seco
         if input.work_deadline == 0 {
           updated.work_deadline = wall + work_seconds;
           updated.dispatch_pending = true;
-          active_count = active_count + 1;
+          running = running + 1;
         } else {
           updated.processing = Processing.Failed;
           updated.failure = "processing_deadline";
@@ -132,16 +149,16 @@ pub fn expire_batch(database: &mut Database, after: &Bytes, wall: Int, work_seco
           observe_conversion(&observer, video_id, input.generation, 0, profile, "expired", to_float(work_seconds), "processing_deadline");
         }
       } else {
-        active_count = active_count + 1;
+        running = running + 1;
       }
     }
     i = i + 1;
   }
-  observe_backlog(&observer, active_count);
   if inputs.len() < 64 {
-    return Ok(Bytes.new());
+    observe_backlog(&observer, running);
+    return Ok(new_conversion_scan());
   }
-  return Ok(cursor);
+  return Ok(ConversionScan { cursor: cursor, active_count: running });
 }
 
 fn pending(database: &mut Database, cursor: &Bytes, wall: Int) -> Result<HttpResponse, DbError>

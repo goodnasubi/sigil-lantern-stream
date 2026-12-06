@@ -705,18 +705,67 @@ def run(toro_dir, deps_dir):
                                     "republish_without_reconvert_ok": True,
                                 }
 
-                                # 5. P2-2: Fault isolation on Video A directory does not stop Video B
+                                # 5. P2-2: Fault isolation on Video A directory does not stop Video B or Toro
                                 pub_b_dir = data / "public" / vid_b
                                 gen_b = next(p.name for p in pub_b_dir.iterdir() if p.is_dir())
-                                os.chmod(pub_a_dir, 0o000)
+                                gen_a_current = gen_dirs_after[-1]
+                                pub_a_backup = work / "pub_a_backup"
+                                # Replace Video A's delivery directory with a regular file so directory
+                                # open/create/reconcile fails with ENOTDIR even when running as root.
+                                os.rename(pub_a_dir, pub_a_backup)
+                                pub_a_dir.write_bytes(b"fault-injected")
                                 try:
+                                    # Confirm the filesystem fault is real even under root privileges.
+                                    try:
+                                        os.listdir(pub_a_dir)
+                                        raise AssertionError("expected ENOTDIR on fault-injected Video A path")
+                                    except NotADirectoryError:
+                                        pass
+                                    st_a_fail, _, _ = aegis_http(aegis_port, "GET", f"/media/{vid_a}/{gen_a_current}/master.m3u8")
+                                    assert st_a_fail != 200, f"expected Video A delivery failure under fault, got {st_a_fail}"
+
+                                    # Keep the fault active across at least one Toro 1s reconciliation cycle.
+                                    time.sleep(2.0)
+                                    assert toro_proc.poll() is None, "Toro exited during reconciliation of broken Video A dir"
+                                    assert pub_a_dir.is_file(), "fault-injected file unexpectedly removed during reconciliation"
+
+                                    # Verify Video B delivery and Toro catalog/management requests continue to succeed.
                                     st_b_ok, _, _ = aegis_http(aegis_port, "GET", f"/media/{vid_b}/{gen_b}/master.m3u8")
                                     assert st_b_ok == 200, f"Video B failed while Video A dir broken: {st_b_ok}"
-                                    MEASUREMENTS["fault_isolation_p2_2"] = {"video_b_delivery_ok": True}
+                                    st_cat, _, body_cat = aegis_http(aegis_port, "GET", "/api/catalog")
+                                    assert st_cat == 200 and vid_b.encode() in body_cat, (st_cat, body_cat[:200])
+                                    b_detail, _ = request(toro_port, "GET", f"/api/videos/{vid_b}", cookie=cookie)
+                                    assert b_detail["id"] == vid_b and b_detail["publication"] == "published", b_detail
+                                    MEASUREMENTS["fault_isolation_p2_2"] = {
+                                        "video_a_fault_status": st_a_fail,
+                                        "toro_alive_after_reconcile": True,
+                                        "video_b_delivery_ok": True,
+                                        "catalog_status": st_cat,
+                                        "management_detail_ok": True,
+                                    }
                                 finally:
-                                    os.chmod(pub_a_dir, 0o700)
+                                    if pub_a_dir.is_file():
+                                        pub_a_dir.unlink()
+                                    if pub_a_backup.exists() and not pub_a_dir.exists():
+                                        os.rename(pub_a_backup, pub_a_dir)
                         finally:
                             bridge.close()
+
+                    # Allow Toro's background Argus observer to finish flushing metrics before shutdown.
+                    def toro_telemetry_flushed():
+                        st_c, body_c = query_argus(
+                            argus_port, "/api/metrics?component=sigil-lantern-stream&name=toro_conversion_total"
+                        )
+                        st_p, body_p = query_argus(
+                            argus_port, "/api/metrics?component=sigil-lantern-stream&name=toro_playback_responses_total"
+                        )
+                        if st_c != 200 or st_p != 200:
+                            return False
+                        cm = json.loads(body_c.decode("utf-8"))
+                        pm = json.loads(body_p.decode("utf-8"))
+                        return cm.get("samples", 0) >= 2 and cm.get("max", 0.0) >= 2.0 and pm.get("samples", 0) >= 1
+
+                    until(toro_telemetry_flushed, seconds=25)
 
                 # 6. Restart recovery check
                 with server(toro_dir, toro_env) as (toro_port2, _):
@@ -728,22 +777,71 @@ def run(toro_dir, deps_dir):
                     assert resp_r.status == 200 and vid_b.encode() in body_r, resp_r.status
                     MEASUREMENTS["restart_recovery"] = {"videos_preserved": True}
 
-            # 7. Verify argus-observe recorded logs & metrics
-            time.sleep(1.0)
+            # 7. Verify argus-observe recorded Toro-specific logs & metrics
+            time.sleep(1.5)
             st_comp, body_comp = query_argus(argus_port, "/api/components")
-            st_logs, body_logs = query_argus(argus_port, "/api/logs?limit=50")
+            st_logs, body_logs = query_argus(argus_port, "/api/logs?component=sigil-lantern-stream&limit=50")
             assert st_comp == 200 and st_logs == 200, (st_comp, st_logs, body_logs[:200])
             comp_json = json.loads(body_comp.decode("utf-8"))
             logs_json = json.loads(body_logs.decode("utf-8"))
             log_items = logs_json if isinstance(logs_json, list) else logs_json.get("logs", logs_json.get("items", []))
-            st_mets, body_mets = query_argus(argus_port, "/api/metrics?component=toro&name=toro_requests_total")
+            assert log_items, f"no sigil-lantern-stream logs recorded in Argus: {logs_json}"
+            assert all(item.get("component") == "sigil-lantern-stream" for item in log_items), log_items[:3]
+            log_msgs = {item.get("msg") for item in log_items}
+            for expected_msg in ("conversion_finished", "conversion_dlq", "playback_response"):
+                assert expected_msg in log_msgs, f"missing expected Toro log {expected_msg!r} in {sorted(log_msgs)}"
+            raw_logs_text = body_logs.decode("utf-8")
+            for expected_vid in (vid_a, vid_b, vid_bad):
+                assert expected_vid in raw_logs_text, f"missing video_id {expected_vid} in Toro Argus logs"
+
+            st_conv, body_conv = query_argus(
+                argus_port, "/api/metrics?component=sigil-lantern-stream&name=toro_conversion_total"
+            )
+            assert st_conv == 200, (st_conv, body_conv[:200])
+            conv_metric = json.loads(body_conv.decode("utf-8"))
+            assert conv_metric.get("component") == "sigil-lantern-stream", conv_metric
+            assert conv_metric.get("name") == "toro_conversion_total", conv_metric
+            assert conv_metric.get("samples", 0) >= 2 and conv_metric.get("max", 0.0) >= 2.0, conv_metric
+
+            st_dlq, body_dlq = query_argus(
+                argus_port, "/api/metrics?component=sigil-lantern-stream&name=toro_conversion_dlq_total"
+            )
+            assert st_dlq == 200, (st_dlq, body_dlq[:200])
+            dlq_metric = json.loads(body_dlq.decode("utf-8"))
+            assert dlq_metric.get("samples", 0) >= 1 and dlq_metric.get("max", 0.0) >= 1.0, dlq_metric
+
+            st_play, body_play = query_argus(
+                argus_port, "/api/metrics?component=sigil-lantern-stream&name=toro_playback_responses_total"
+            )
+            assert st_play == 200, (st_play, body_play[:200])
+            play_metric = json.loads(body_play.decode("utf-8"))
+            assert play_metric.get("samples", 0) >= 1 and play_metric.get("max", 0.0) >= 1.0, play_metric
+
+            st_backlog, body_backlog = query_argus(
+                argus_port, "/api/metrics?component=sigil-lantern-stream&name=toro_conversion_backlog"
+            )
+            assert st_backlog == 200, (st_backlog, body_backlog[:200])
+            backlog_metric = json.loads(body_backlog.decode("utf-8"))
+            assert backlog_metric.get("samples", 0) >= 1, backlog_metric
+
+            st_disk, body_disk = query_argus(
+                argus_port, "/api/metrics?component=sigil-lantern-stream&name=toro_disk_used_bytes"
+            )
+            assert st_disk == 200, (st_disk, body_disk[:200])
+            disk_metric = json.loads(body_disk.decode("utf-8"))
+            assert disk_metric.get("samples", 0) >= 1, disk_metric
+
             MEASUREMENTS["argus_observe"] = {
                 "components_status": st_comp,
                 "components": comp_json,
                 "logs_status": st_logs,
-                "log_count": len(log_items),
-                "metrics_status": st_mets,
-                "metrics_sample": body_mets.decode("utf-8", errors="replace")[:300],
+                "toro_log_count": len(log_items),
+                "toro_log_messages": sorted(m for m in log_msgs if m is not None),
+                "toro_conversion_total": conv_metric,
+                "toro_conversion_dlq_total": dlq_metric,
+                "toro_playback_responses_total": play_metric,
+                "toro_conversion_backlog": backlog_metric,
+                "toro_disk_used_bytes": disk_metric,
             }
 
         # 8. P2-7 invalid archive tests

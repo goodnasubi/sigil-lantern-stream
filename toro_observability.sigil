@@ -487,7 +487,7 @@ fn deliver(port: Int, line: &Line) -> Bool
   ensures none
   effects clock, net.client, task.spawn, task.suspend
 {
-  return task.timeout(200, || send(port, &line)).unwrap_or(false);
+  return task.timeout(2000, || send(port, &line)).unwrap_or(false);
 }
 
 fn flush_all(port: Int, sample: &Metric, ts: &String) -> Bool
