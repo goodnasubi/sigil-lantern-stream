@@ -10,7 +10,7 @@
 
 1. **`argus-observe`**: 観測収集口をループバックで待受する。
 2. **`toro`**（および必要に応じ `toro-herald`・ワーカー）: `TORO_ARGUS_PORT` に収集口のポートを指定して起動する。`TORO_ARGUS_PORT` が未設定または `0` の場合は送出を無効化する。収集口が停止していても Toro 本体の処理は継続する。
-3. **`sigix`**: `/media/` を `$TORO_DATA/public` の静的配信（`.m3u8` / `.mp4` / `.m4s` の MIME と `Cache-Control: no-store`）、`/assets/` を `hls.min.js` の静的配信、`/` を Toro の公開待受（`TORO_PORT`）への転送として起動する。
+3. **`sigix`**: `/media/` を `$TORO_DATA/public` の静的配信（`.m3u8` / `.mp4` / `.m4s` の MIME と `Cache-Control: no-store`）、`/assets/` を `hls.min.js` の静的配信、`/` を Toro の公開待受（`TORO_PORT`）への転送として起動する。`aegis-waf` から PROXY protocol v2 を受けるため、設定に `"proxy_protocol": true` と `"trusted_proxies"` を書く（対応版の `sigix` が前提。§5 参照）。
 4. **`aegis-waf`**: 後段に `sigix` を指定して起動する。既定の本文上限は 1 MiB。
 5. **`shield-tls`**: TLS 終端として `aegis-waf` の前段に配置する。
 6. **`atlas-dns`**: サービス名の名前解決を提供する。
@@ -87,5 +87,5 @@ Linux x86-64 環境での実測結果に基づき、現行構成の上限と予�
 第5段の通し確認で判明した、依存部品側の未実装・未対応項目は次のとおり。
 
 1. **`sigil-shield-tls`**: 常駐で後段へ中継する CLI が未実装（試験では既存の相互運用サーバー `stage7_interop_server.sigil` を使用）。
-2. **`sigix`**: PROXY protocol v2 に未対応（`aegis-waf` からの転送を受けるため、試験では最小の PROXY protocol v2 strip bridge を経由）。
+2. **`sigix`**: PROXY protocol v2 は対応済み（`sigix` の PR #10、main の `d79db53` で確認）。設定の最上位に `"proxy_protocol": true` と `"trusted_proxies": ["127.0.0.1"]` を書くと、`aegis-waf` からの PROXY v2 付きの接続を直接受け付け、橋渡しは要らない。有効にした待ち受けは PROXY v2 の接続だけを受けるので、疎通確認の要求にも前置きが要る。対応前の版（`7661456` など）では動かない。
 3. **`sigil-argus-observe`**: 独立した収集 CLI ラッパーが未提供（試験では `sigil-aegis-waf/tests/argus_collector.sigil` をビルドして収集口として使用）。

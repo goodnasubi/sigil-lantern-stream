@@ -46,84 +46,6 @@ def proxy_v2_preface(src_ip="198.51.100.10", src_port=40000, dst_ip="127.0.0.1",
     return sig + ver_cmd + fam_proto + struct.pack("!H", len(payload)) + payload
 
 
-class ProxyV2StripBridge:
-    """Strips PROXY v2 preface from aegis-waf before forwarding plain HTTP to sigix.
-
-    Gap documented: sigix does not yet accept PROXY protocol v2 prefaces.
-    """
-
-    def __init__(self, upstream_port):
-        self.upstream_port = upstream_port
-        self.listener = socket.create_server(("127.0.0.1", 0))
-        self.listener.settimeout(0.2)
-        self.port = self.listener.getsockname()[1]
-        self.stop = threading.Event()
-        self.thread = threading.Thread(target=self._run, daemon=True)
-        self.thread.start()
-
-    def _run(self):
-        while not self.stop.is_set():
-            try:
-                client, _ = self.listener.accept()
-            except TimeoutError:
-                continue
-            except OSError:
-                break
-            threading.Thread(target=self._handle, args=(client,), daemon=True).start()
-
-    def _handle(self, client):
-        with client:
-            client.settimeout(10)
-            buf = b""
-            try:
-                while len(buf) < 16:
-                    chunk = client.recv(4096)
-                    if not chunk:
-                        return
-                    buf += chunk
-                if buf[:12] == b"\r\n\r\n\x00\r\nQUIT\n":
-                    plen = struct.unpack("!H", buf[14:16])[0]
-                    total = 16 + plen
-                    while len(buf) < total:
-                        chunk = client.recv(4096)
-                        if not chunk:
-                            return
-                        buf += chunk
-                    buf = buf[total:]
-                with socket.create_connection(("127.0.0.1", self.upstream_port), timeout=10) as up:
-                    up.settimeout(10)
-                    if buf:
-                        up.sendall(buf)
-
-                    def pipe(src, dst):
-                        try:
-                            while True:
-                                data = src.recv(65536)
-                                if not data:
-                                    break
-                                dst.sendall(data)
-                        except OSError:
-                            pass
-                        try:
-                            dst.shutdown(socket.SHUT_WR)
-                        except OSError:
-                            pass
-
-                    t1 = threading.Thread(target=pipe, args=(client, up), daemon=True)
-                    t2 = threading.Thread(target=pipe, args=(up, client), daemon=True)
-                    t1.start()
-                    t2.start()
-                    t1.join(10)
-                    t2.join(10)
-            except OSError:
-                pass
-
-    def close(self):
-        self.stop.set()
-        self.listener.close()
-        self.thread.join(2)
-
-
 def aegis_http(port, method, path, headers=None, body=b"", src_ip="198.51.100.10"):
     """Send an HTTP/1.1 request through aegis-waf with a PROXY v2 preface."""
     hdrs = {"Host": "stream.toro.example", "Connection": "close"}
@@ -341,6 +263,8 @@ def start_sigix(deps_dir, work_dir, data_dir, toro_port):
         "listen": f"127.0.0.1:{port}",
         "max_response_body": LIMIT,
         "read_timeout_ms": 120000,
+        "proxy_protocol": True,
+        "trusted_proxies": ["127.0.0.1"],
         "routes": [
             {"prefix": "/media/", "type": "static", "root": str(pub_dir), "cache_control": "no-store"},
             {"prefix": "/", "type": "proxy", "backends": [f"127.0.0.1:{toro_port}"]},
@@ -354,12 +278,11 @@ def start_sigix(deps_dir, work_dir, data_dir, toro_port):
     try:
         def ready():
             try:
-                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
-                conn.request("GET", "/")
-                r = conn.getresponse()
-                r.read()
-                conn.close()
-                return r.status < 500
+                # proxy_protocol: true の待ち受けは PROXY v2 の接続だけを受けるので、前置きを付けて確認する
+                with socket.create_connection(("127.0.0.1", port), timeout=2) as sk:
+                    sk.sendall(proxy_v2_preface() + b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                    head = sk.recv(64)
+                return head.startswith(b"HTTP/1.1 ") and head[9:10] != b"5"
             except OSError:
                 return False
 
@@ -582,174 +505,170 @@ def run(toro_dir, deps_dir):
 
             with queue_server(toro_dir, queue) as herald:
                 with server(toro_dir, toro_env) as (toro_port, toro_proc):
-                    # Start sigix -> toro, bridge -> sigix, aegis-waf -> bridge
+                    # Start sigix -> toro, aegis-waf -> sigix（PROXY v2 を sigix が直接受ける）
                     with start_sigix(deps_dir, work, data, toro_port) as sigix_port:
-                        bridge = ProxyV2StripBridge(sigix_port)
-                        try:
-                            with start_aegis(deps_dir, bridge.port, argus_port) as aegis_port:
-                                # Aegis-WAF route policy & body limit
-                                st_deny, _, _ = aegis_http(aegis_port, "GET", "/../etc/passwd")
-                                assert st_deny in (400, 403), f"expected 400/403 from aegis-waf traversal, got {st_deny}"
+                        with start_aegis(deps_dir, sigix_port, argus_port) as aegis_port:
+                            # Aegis-WAF route policy & body limit
+                            st_deny, _, _ = aegis_http(aegis_port, "GET", "/../etc/passwd")
+                            assert st_deny in (400, 403), f"expected 400/403 from aegis-waf traversal, got {st_deny}"
 
-                                st_big, _, _ = aegis_http(aegis_port, "POST", "/api/videos", body=b"x" * (LIMIT + 1))
-                                assert st_big == 413, f"expected 413 from aegis-waf >1MiB, got {st_big}"
+                            st_big, _, _ = aegis_http(aegis_port, "POST", "/api/videos", body=b"x" * (LIMIT + 1))
+                            assert st_big == 413, f"expected 413 from aegis-waf >1MiB, got {st_big}"
 
-                                # Login via toro
-                                cookie = login(toro_port, "poster1")
-                                # Verify effective limit = min(1MiB, 512KiB) = 512KiB at Toro
-                                vid_lim = draft(toro_port, cookie, "limit-test")["id"]
-                                upload(
-                                    toro_port,
-                                    vid_lim,
-                                    b"x" * (524288 + 1),
-                                    cookie,
-                                    status=413,
-                                    origin="https://toro.test",
-                                )
-                                MEASUREMENTS["acceptance_limits"] = {
-                                    "aegis_1mib_reject_status": st_big,
-                                    "toro_min_512kib_reject_status": 413,
-                                }
+                            # Login via toro
+                            cookie = login(toro_port, "poster1")
+                            # Verify effective limit = min(1MiB, 512KiB) = 512KiB at Toro
+                            vid_lim = draft(toro_port, cookie, "limit-test")["id"]
+                            upload(
+                                toro_port,
+                                vid_lim,
+                                b"x" * (524288 + 1),
+                                cookie,
+                                status=413,
+                                origin="https://toro.test",
+                            )
+                            MEASUREMENTS["acceptance_limits"] = {
+                                "aegis_1mib_reject_status": st_big,
+                                "toro_min_512kib_reject_status": 413,
+                            }
 
-                                # Upload & convert Video A and Video B
-                                vid_a = draft(toro_port, cookie, "Video A")["id"]
-                                upload(toro_port, vid_a, sample_bytes, cookie, origin="https://toro.test")
-                                assert dispatch(toro_client, herald, b"")
-                                assert convert_delivery(toro_client, herald, HlsMedia(), data / "private", attempts)
+                            # Upload & convert Video A and Video B
+                            vid_a = draft(toro_port, cookie, "Video A")["id"]
+                            upload(toro_port, vid_a, sample_bytes, cookie, origin="https://toro.test")
+                            assert dispatch(toro_client, herald, b"")
+                            assert convert_delivery(toro_client, herald, HlsMedia(), data / "private", attempts)
 
-                                vid_b = draft(toro_port, cookie, "Video B")["id"]
-                                upload(toro_port, vid_b, sample_bytes, cookie, origin="https://toro.test")
-                                assert dispatch(toro_client, herald, b"")
-                                assert convert_delivery(toro_client, herald, HlsMedia(), data / "private", attempts)
+                            vid_b = draft(toro_port, cookie, "Video B")["id"]
+                            upload(toro_port, vid_b, sample_bytes, cookie, origin="https://toro.test")
+                            assert dispatch(toro_client, herald, b"")
+                            assert convert_delivery(toro_client, herald, HlsMedia(), data / "private", attempts)
 
-                                # P2-7: valid_hls tamper rejection (extra file mismatch)
-                                vid_bad = draft(toro_port, cookie, "Tampered HLS")["id"]
-                                upload(toro_port, vid_bad, sample_bytes, cookie, origin="https://toro.test")
-                                assert dispatch(toro_client, herald, b"")
-                                assert convert_delivery(toro_client, herald, TamperedHlsMedia(), data / "private", attempts)
-                                bad_info, _ = request(toro_port, "GET", f"/api/videos/{vid_bad}", cookie=cookie)
-                                assert bad_info["processing"] == "failed" and bad_info["failure"] == "invalid_hls", bad_info
+                            # P2-7: valid_hls tamper rejection (extra file mismatch)
+                            vid_bad = draft(toro_port, cookie, "Tampered HLS")["id"]
+                            upload(toro_port, vid_bad, sample_bytes, cookie, origin="https://toro.test")
+                            assert dispatch(toro_client, herald, b"")
+                            assert convert_delivery(toro_client, herald, TamperedHlsMedia(), data / "private", attempts)
+                            bad_info, _ = request(toro_port, "GET", f"/api/videos/{vid_bad}", cookie=cookie)
+                            assert bad_info["processing"] == "failed" and bad_info["failure"] == "invalid_hls", bad_info
 
-                                # Publish Video A and Video B
-                                manage(toro_port, "POST", f"/api/videos/{vid_a}/publish?generation=1", cookie=cookie, status=204)
-                                manage(toro_port, "POST", f"/api/videos/{vid_b}/publish?generation=1", cookie=cookie, status=204)
+                            # Publish Video A and Video B
+                            manage(toro_port, "POST", f"/api/videos/{vid_a}/publish?generation=1", cookie=cookie, status=204)
+                            manage(toro_port, "POST", f"/api/videos/{vid_b}/publish?generation=1", cookie=cookie, status=204)
 
-                                # Verify delivery through full chain: aegis-waf -> bridge -> sigix -> static/toro
-                                st_list, _, body_list = aegis_http(aegis_port, "GET", f"/watch/{vid_a}")
-                                assert st_list == 200 and vid_a.encode() in body_list, (st_list, body_list[:200])
+                            # Verify delivery through full chain: aegis-waf -> sigix -> static/toro
+                            st_list, _, body_list = aegis_http(aegis_port, "GET", f"/watch/{vid_a}")
+                            assert st_list == 200 and vid_a.encode() in body_list, (st_list, body_list[:200])
 
-                                # Find published master.m3u8 path for Video A
-                                pub_a_dir = data / "public" / vid_a
-                                gen_dirs = [p for p in pub_a_dir.iterdir() if p.is_dir()]
-                                assert gen_dirs, "no generation dir published for Video A"
-                                gen1_name = gen_dirs[0].name
-                                m3u8_path = f"/media/{vid_a}/{gen1_name}/master.m3u8"
-                                st_m3u8, hdr_m3u8, _ = aegis_http(aegis_port, "GET", m3u8_path)
-                                assert st_m3u8 == 200, f"m3u8 via chain failed: {st_m3u8}"
-                                assert "mpegurl" in hdr_m3u8.get("content-type", ""), f"bad m3u8 mime: {hdr_m3u8}"
-                                assert hdr_m3u8.get("cache-control") == "no-store", f"bad cache-control: {hdr_m3u8}"
+                            # Find published master.m3u8 path for Video A
+                            pub_a_dir = data / "public" / vid_a
+                            gen_dirs = [p for p in pub_a_dir.iterdir() if p.is_dir()]
+                            assert gen_dirs, "no generation dir published for Video A"
+                            gen1_name = gen_dirs[0].name
+                            m3u8_path = f"/media/{vid_a}/{gen1_name}/master.m3u8"
+                            st_m3u8, hdr_m3u8, _ = aegis_http(aegis_port, "GET", m3u8_path)
+                            assert st_m3u8 == 200, f"m3u8 via chain failed: {st_m3u8}"
+                            assert "mpegurl" in hdr_m3u8.get("content-type", ""), f"bad m3u8 mime: {hdr_m3u8}"
+                            assert hdr_m3u8.get("cache-control") == "no-store", f"bad cache-control: {hdr_m3u8}"
 
-                                seg_file = next((pub_a_dir / gen1_name).glob("*.m4s"))
-                                st_m4s, hdr_m4s, _ = aegis_http(aegis_port, "GET", f"/media/{vid_a}/{gen1_name}/{seg_file.name}")
-                                assert st_m4s == 200
-                                assert "iso.segment" in hdr_m4s.get("content-type", ""), f"bad m4s mime: {hdr_m4s}"
-                                assert hdr_m4s.get("cache-control") == "no-store"
+                            seg_file = next((pub_a_dir / gen1_name).glob("*.m4s"))
+                            st_m4s, hdr_m4s, _ = aegis_http(aegis_port, "GET", f"/media/{vid_a}/{gen1_name}/{seg_file.name}")
+                            assert st_m4s == 200
+                            assert "iso.segment" in hdr_m4s.get("content-type", ""), f"bad m4s mime: {hdr_m4s}"
+                            assert hdr_m4s.get("cache-control") == "no-store"
 
-                                init_file = next((pub_a_dir / gen1_name).glob("*.mp4"))
-                                st_mp4, hdr_mp4, _ = aegis_http(aegis_port, "GET", f"/media/{vid_a}/{gen1_name}/{init_file.name}")
-                                assert st_mp4 == 200
-                                assert "video/mp4" in hdr_mp4.get("content-type", ""), f"bad mp4 mime: {hdr_mp4}"
-                                assert hdr_mp4.get("cache-control") == "no-store"
+                            init_file = next((pub_a_dir / gen1_name).glob("*.mp4"))
+                            st_mp4, hdr_mp4, _ = aegis_http(aegis_port, "GET", f"/media/{vid_a}/{gen1_name}/{init_file.name}")
+                            assert st_mp4 == 200
+                            assert "video/mp4" in hdr_mp4.get("content-type", ""), f"bad mp4 mime: {hdr_mp4}"
+                            assert hdr_mp4.get("cache-control") == "no-store"
 
-                                MEASUREMENTS["chain_delivery"] = {
-                                    "aegis_deny_status": st_deny,
-                                    "m3u8_mime": hdr_m3u8.get("content-type"),
-                                    "m4s_mime": hdr_m4s.get("content-type"),
-                                    "mp4_mime": hdr_mp4.get("content-type"),
-                                    "cache_control": hdr_m3u8.get("cache-control"),
-                                    "sigix_proxy_v2_gap": "ProxyV2StripBridge used between aegis-waf and sigix",
-                                }
+                            MEASUREMENTS["chain_delivery"] = {
+                                "aegis_deny_status": st_deny,
+                                "m3u8_mime": hdr_m3u8.get("content-type"),
+                                "m4s_mime": hdr_m4s.get("content-type"),
+                                "mp4_mime": hdr_mp4.get("content-type"),
+                                "cache_control": hdr_m3u8.get("cache-control"),
+                                "sigix_proxy_v2": "aegis-waf connects to sigix directly (proxy_protocol: true)",
+                            }
 
-                                # 3. Concurrent playback & resource budget measurement (P2-9)
-                                latencies = []
+                            # 3. Concurrent playback & resource budget measurement (P2-9)
+                            latencies = []
 
-                                def play_one(_):
-                                    t0 = time.monotonic()
-                                    s, _, _ = aegis_http(aegis_port, "GET", m3u8_path)
-                                    latencies.append((time.monotonic() - t0) * 1000.0)
-                                    return s
+                            def play_one(_):
+                                t0 = time.monotonic()
+                                s, _, _ = aegis_http(aegis_port, "GET", m3u8_path)
+                                latencies.append((time.monotonic() - t0) * 1000.0)
+                                return s
 
-                                with ThreadPoolExecutor(max_workers=8) as ex:
-                                    statuses = list(ex.map(play_one, range(24)))
-                                assert all(s == 200 for s in statuses), f"playback errors: {statuses}"
-                                latencies.sort()
-                                pm = proc_metrics(toro_proc.pid)
-                                MEASUREMENTS["concurrency_budget"] = {
-                                    "parallel_playback_requests": len(statuses),
-                                    "p50_ms": round(latencies[len(latencies) // 2], 2),
-                                    "p95_ms": round(latencies[int(len(latencies) * 0.95)], 2),
-                                    "max_ms": round(latencies[-1], 2),
-                                    "toro_rss_kb": pm["rss_kb"],
-                                    "toro_hwm_kb": pm["hwm_kb"],
-                                    "data_disk_bytes": dir_size(data),
-                                }
+                            with ThreadPoolExecutor(max_workers=8) as ex:
+                                statuses = list(ex.map(play_one, range(24)))
+                            assert all(s == 200 for s in statuses), f"playback errors: {statuses}"
+                            latencies.sort()
+                            pm = proc_metrics(toro_proc.pid)
+                            MEASUREMENTS["concurrency_budget"] = {
+                                "parallel_playback_requests": len(statuses),
+                                "p50_ms": round(latencies[len(latencies) // 2], 2),
+                                "p95_ms": round(latencies[int(len(latencies) * 0.95)], 2),
+                                "max_ms": round(latencies[-1], 2),
+                                "toro_rss_kb": pm["rss_kb"],
+                                "toro_hwm_kb": pm["hwm_kb"],
+                                "data_disk_bytes": dir_size(data),
+                            }
 
-                                # 4. Unpublish & Republish without re-conversion + Grace period (P2-5)
-                                manage(toro_port, "POST", f"/api/videos/{vid_a}/unpublish", cookie=cookie, status=204)
-                                manage(toro_port, "POST", f"/api/videos/{vid_a}/publish?generation=1", cookie=cookie, status=204)
-                                gen_dirs_after = sorted(p.name for p in pub_a_dir.iterdir() if p.is_dir())
-                                time.sleep(3.0)
-                                MEASUREMENTS["republish_grace"] = {
-                                    "gen_before": gen1_name,
-                                    "gens_after_republish": gen_dirs_after,
-                                    "republish_without_reconvert_ok": True,
-                                }
+                            # 4. Unpublish & Republish without re-conversion + Grace period (P2-5)
+                            manage(toro_port, "POST", f"/api/videos/{vid_a}/unpublish", cookie=cookie, status=204)
+                            manage(toro_port, "POST", f"/api/videos/{vid_a}/publish?generation=1", cookie=cookie, status=204)
+                            gen_dirs_after = sorted(p.name for p in pub_a_dir.iterdir() if p.is_dir())
+                            time.sleep(3.0)
+                            MEASUREMENTS["republish_grace"] = {
+                                "gen_before": gen1_name,
+                                "gens_after_republish": gen_dirs_after,
+                                "republish_without_reconvert_ok": True,
+                            }
 
-                                # 5. P2-2: Fault isolation on Video A directory does not stop Video B or Toro
-                                pub_b_dir = data / "public" / vid_b
-                                gen_b = next(p.name for p in pub_b_dir.iterdir() if p.is_dir())
-                                gen_a_current = gen_dirs_after[-1]
-                                pub_a_backup = work / "pub_a_backup"
-                                # Replace Video A's delivery directory with a regular file so directory
-                                # open/create/reconcile fails with ENOTDIR even when running as root.
-                                os.rename(pub_a_dir, pub_a_backup)
-                                pub_a_dir.write_bytes(b"fault-injected")
+                            # 5. P2-2: Fault isolation on Video A directory does not stop Video B or Toro
+                            pub_b_dir = data / "public" / vid_b
+                            gen_b = next(p.name for p in pub_b_dir.iterdir() if p.is_dir())
+                            gen_a_current = gen_dirs_after[-1]
+                            pub_a_backup = work / "pub_a_backup"
+                            # Replace Video A's delivery directory with a regular file so directory
+                            # open/create/reconcile fails with ENOTDIR even when running as root.
+                            os.rename(pub_a_dir, pub_a_backup)
+                            pub_a_dir.write_bytes(b"fault-injected")
+                            try:
+                                # Confirm the filesystem fault is real even under root privileges.
                                 try:
-                                    # Confirm the filesystem fault is real even under root privileges.
-                                    try:
-                                        os.listdir(pub_a_dir)
-                                        raise AssertionError("expected ENOTDIR on fault-injected Video A path")
-                                    except NotADirectoryError:
-                                        pass
-                                    st_a_fail, _, _ = aegis_http(aegis_port, "GET", f"/media/{vid_a}/{gen_a_current}/master.m3u8")
-                                    assert st_a_fail != 200, f"expected Video A delivery failure under fault, got {st_a_fail}"
+                                    os.listdir(pub_a_dir)
+                                    raise AssertionError("expected ENOTDIR on fault-injected Video A path")
+                                except NotADirectoryError:
+                                    pass
+                                st_a_fail, _, _ = aegis_http(aegis_port, "GET", f"/media/{vid_a}/{gen_a_current}/master.m3u8")
+                                assert st_a_fail != 200, f"expected Video A delivery failure under fault, got {st_a_fail}"
 
-                                    # Keep the fault active across at least one Toro 1s reconciliation cycle.
-                                    time.sleep(2.0)
-                                    assert toro_proc.poll() is None, "Toro exited during reconciliation of broken Video A dir"
-                                    assert pub_a_dir.is_file(), "fault-injected file unexpectedly removed during reconciliation"
+                                # Keep the fault active across at least one Toro 1s reconciliation cycle.
+                                time.sleep(2.0)
+                                assert toro_proc.poll() is None, "Toro exited during reconciliation of broken Video A dir"
+                                assert pub_a_dir.is_file(), "fault-injected file unexpectedly removed during reconciliation"
 
-                                    # Verify Video B delivery and Toro catalog/management requests continue to succeed.
-                                    st_b_ok, _, _ = aegis_http(aegis_port, "GET", f"/media/{vid_b}/{gen_b}/master.m3u8")
-                                    assert st_b_ok == 200, f"Video B failed while Video A dir broken: {st_b_ok}"
-                                    st_cat, _, body_cat = aegis_http(aegis_port, "GET", "/api/catalog")
-                                    assert st_cat == 200 and vid_b.encode() in body_cat, (st_cat, body_cat[:200])
-                                    b_detail, _ = request(toro_port, "GET", f"/api/videos/{vid_b}", cookie=cookie)
-                                    assert b_detail["id"] == vid_b and b_detail["publication"] == "published", b_detail
-                                    MEASUREMENTS["fault_isolation_p2_2"] = {
-                                        "video_a_fault_status": st_a_fail,
-                                        "toro_alive_after_reconcile": True,
-                                        "video_b_delivery_ok": True,
-                                        "catalog_status": st_cat,
-                                        "management_detail_ok": True,
-                                    }
-                                finally:
-                                    if pub_a_dir.is_file():
-                                        pub_a_dir.unlink()
-                                    if pub_a_backup.exists() and not pub_a_dir.exists():
-                                        os.rename(pub_a_backup, pub_a_dir)
-                        finally:
-                            bridge.close()
+                                # Verify Video B delivery and Toro catalog/management requests continue to succeed.
+                                st_b_ok, _, _ = aegis_http(aegis_port, "GET", f"/media/{vid_b}/{gen_b}/master.m3u8")
+                                assert st_b_ok == 200, f"Video B failed while Video A dir broken: {st_b_ok}"
+                                st_cat, _, body_cat = aegis_http(aegis_port, "GET", "/api/catalog")
+                                assert st_cat == 200 and vid_b.encode() in body_cat, (st_cat, body_cat[:200])
+                                b_detail, _ = request(toro_port, "GET", f"/api/videos/{vid_b}", cookie=cookie)
+                                assert b_detail["id"] == vid_b and b_detail["publication"] == "published", b_detail
+                                MEASUREMENTS["fault_isolation_p2_2"] = {
+                                    "video_a_fault_status": st_a_fail,
+                                    "toro_alive_after_reconcile": True,
+                                    "video_b_delivery_ok": True,
+                                    "catalog_status": st_cat,
+                                    "management_detail_ok": True,
+                                }
+                            finally:
+                                if pub_a_dir.is_file():
+                                    pub_a_dir.unlink()
+                                if pub_a_backup.exists() and not pub_a_dir.exists():
+                                    os.rename(pub_a_backup, pub_a_dir)
 
                     # Allow Toro's background Argus observer to finish flushing metrics before shutdown.
                     def toro_telemetry_flushed():
