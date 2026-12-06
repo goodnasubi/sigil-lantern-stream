@@ -19,8 +19,19 @@ fetch_pinned() {
     git -C "$source_dir" fetch -q --no-tags --depth=1 "$url" "$revision"
     git -C "$source_dir" checkout -q --detach FETCH_HEAD
   fi
-  test "$(git -C "$source_dir" rev-parse HEAD)" = "$revision"
-  test -z "$(git -C "$source_dir" status --porcelain)"
+  actual=$(git -C "$source_dir" rev-parse HEAD) || {
+    echo "build-stage2: $source_dir の HEAD を読めない（git のリポジトリではない）" >&2
+    return 1
+  }
+  if [ "$actual" != "$revision" ]; then
+    echo "build-stage2: $source_dir の HEAD がピン留めと一致しない（期待 $revision / 実際 $actual）。" >&2
+    echo "build-stage2: 未作成のディレクトリを環境変数（SIGIL_CONTAINER など）で指すと、ピン留めのリビジョンを自動で取得する。" >&2
+    return 1
+  fi
+  if [ -n "$(git -C "$source_dir" status --porcelain)" ]; then
+    echo "build-stage2: $source_dir に未コミットの変更がある（ピン留め $revision の検証は作業ツリーが清潔なことを求める）。" >&2
+    return 1
+  fi
 }
 
 db=${SIGIL_DB_CORE:-"$scratch/sigil-db"}
