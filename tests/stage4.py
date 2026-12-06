@@ -106,7 +106,7 @@ def verify_browser(port, single, adaptive):
                                .canPlayType('application/vnd.apple.mpegurl')"""):
             for route in (single, adaptive):
                 native.goto(f"http://127.0.0.1:{port}{route}")
-                native.locator("video").evaluate("video => { video.muted = true; return video.play(); }")
+                native.locator("video").evaluate("video => { video.muted = true; void video.play().catch(() => {}); }")
                 until(lambda: native.evaluate("document.querySelector('video').currentTime > 0.3"))
         native.close()
         page = browser.new_page()
@@ -135,7 +135,7 @@ def verify_browser(port, single, adaptive):
             page.goto(f"http://127.0.0.1:{port}{route}")
             until(lambda: page.evaluate(f"window.testPlayer?.levels?.length === {levels}"))
             assert page.evaluate("window.testPlayer.autoLevelEnabled")
-            page.locator("video").evaluate("video => { video.muted = true; return video.play(); }")
+            page.locator("video").evaluate("video => { video.muted = true; void video.play().catch(() => {}); }")
             until(lambda: page.evaluate("document.querySelector('video').currentTime > 0.3"))
             if levels == 2:
                 for level in (0, 1):
@@ -241,9 +241,6 @@ def run(build, base):
             assert request(access, "GET", "/api/catalog?q=720p")[0]["videos"][0]["id"] == video
             manage(access, "DELETE", api, cookie=cookie, status=409)
             if sigix:
-                if os.environ.get("TORO_TEST_CHROMIUM"):
-                    manage(access, "POST", f"/api/videos/{one_video}/publish?generation=1", cookie=cookie)
-                    verify_browser(sigix, f"/watch/{one_video}", watch)
                 for name, mime in [("master.m3u8", "application/vnd.apple.mpegurl"),
                                    ("level0.m3u8", "application/vnd.apple.mpegurl"),
                                    ("init0.mp4", "video/mp4"), ("segment0-00000.m4s", "video/iso.segment")]:
@@ -305,6 +302,16 @@ def run(build, base):
             manage(port, "DELETE", api, cookie=cookie, status=204)
             assert not public.exists() and not first_private.exists() and not second_private.exists()
             assert worker.call("pending")[0] == 204
+
+        if os.environ.get("TORO_TEST_CHROMIUM"):
+            with server(build, env) as (port, _), edge(base, data, port) as sigix:
+                assert sigix, "TORO_TEST_CHROMIUM requires TORO_TEST_SIGIX"
+                adaptive = draft(sigix, cookie, "ABR")["id"]
+                upload(port, adaptive, two, cookie)
+                convert(herald)
+                for identifier in (one_video, adaptive):
+                    manage(sigix, "POST", f"/api/videos/{identifier}/publish?generation=1", cookie=cookie)
+                verify_browser(sigix, f"/watch/{one_video}", f"/watch/{adaptive}")
 
 
 if __name__ == "__main__":

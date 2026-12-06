@@ -181,6 +181,7 @@ TORO_TEST_ROOTFS=/path/to/worker-rootfs TORO_TEST_IMAGE_DIGEST="$WORKER_IMAGE_DI
 運用者が新しい HLS 世代への再処理を指示する。ワーカーの rootfs には更新した `worker/media_app.py` を配置する。
 
 HLS は最大 2 段（360p・720p）で、360p に満たない入力では原本以下の 1 段を生成する。
+映像の出力を 30 fps に揃え、両方の段で約 2 秒ごとにキーフレームを配置する。
 Toro はマスターとメディアの参照、プレイリスト・fMP4 の形式、各ファイルの上限を確認し、
 合格した成果物への参照を非公開領域で確定する。ARTIFACT_LIMIT と OCI scratch の 64 MiB は
 HLS 一式にも適用されるため、長い動画では変換用容量が先に上限に達する場合がある。

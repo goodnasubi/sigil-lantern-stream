@@ -103,7 +103,7 @@ def transcode_hls(source, output):
         scaled_width = max(2, (width * level // height) // 2 * 2)
         bitrate = "2500k" if level == 720 else "800k"
         command += [
-            "-map", "0:v:0", f"-filter:v:{index}", f"scale={scaled_width}:{level}",
+            "-map", "0:v:0", f"-filter:v:{index}", f"fps=30,scale={scaled_width}:{level}",
             f"-threads:v:{index}", "1", f"-b:v:{index}", bitrate,
             f"-maxrate:v:{index}", bitrate, f"-bufsize:v:{index}", bitrate,
             f"-force_key_frames:v:{index}", "expr:gte(t,n_forced*2)",
