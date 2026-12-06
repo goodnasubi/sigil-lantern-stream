@@ -227,7 +227,7 @@ pub fn metadata(body: &Bytes) -> Option<Metadata>
   return Some(out);
 }
 
-fn quoted(text: &String) -> Bytes
+pub fn quoted(text: &String) -> Bytes
   intent "Use the standard JSON serializer for all metadata strings"
   requires none
   ensures none
