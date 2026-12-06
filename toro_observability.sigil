@@ -1,0 +1,753 @@
+module toro_observability
+  targets server
+  trust none
+
+use argus_observe.Label;
+use argus_observe.Level;
+use argus_observe.Line;
+use argus_observe.Metric;
+use argus_observe.MetricKind;
+use argus_observe.label;
+use argus_observe.log_context;
+use argus_observe.log_line;
+use argus_observe.metric;
+use rune_http.decimal;
+
+pub struct LogEvent {
+  level_warn: Bool,
+  msg: String,
+  k1: String,
+  v1: String,
+  k2: String,
+  v2: String,
+  k3: String,
+  v3: String,
+  k4: String,
+  v4: String,
+  k5: String,
+  v5: String,
+}
+
+pub struct ConversionSample {
+  profile: String,
+  outcome: String,
+  duration_secs: Float,
+}
+
+pub struct PlaybackSample {
+  route: String,
+  status_class: String,
+}
+
+pub struct Pending {
+  logs: List<LogEvent>,
+  rejects: List<String>,
+  conversions: List<ConversionSample>,
+  playbacks: List<PlaybackSample>,
+  dlq_delta: Int,
+  backlog: Int,
+  has_backlog: Bool,
+  disk_used: Int,
+  has_disk_used: Bool,
+  dropped: Int,
+}
+
+pub struct Observer {
+  port: Int,
+  capacity: Int,
+  pending: Lock<Pending>,
+}
+
+fn empty_pending() -> Pending
+  intent "Create an empty telemetry batch"
+  requires none
+  ensures none
+  effects none
+{
+  return Pending {
+    logs: List.new(),
+    rejects: List.new(),
+    conversions: List.new(),
+    playbacks: List.new(),
+    dlq_delta: 0,
+    backlog: 0,
+    has_backlog: false,
+    disk_used: 0,
+    has_disk_used: false,
+    dropped: 0,
+  };
+}
+
+pub fn observer(port: Int, capacity: Int) -> Observer
+  intent "Create a bounded Argus telemetry queue owned by the Toro server"
+  requires none
+  ensures none
+  effects none
+{
+  return Observer { port: port, capacity: capacity, pending: Lock.new(empty_pending()) };
+}
+
+fn status_class(status: Int) -> String
+  intent "Classify HTTP status codes into a finite label set"
+  requires none
+  ensures none
+  effects none
+{
+  if status >= 200 && status < 300 {
+    return "2xx";
+  }
+  if status >= 300 && status < 400 {
+    return "3xx";
+  }
+  if status >= 400 && status < 500 {
+    return "4xx";
+  }
+  if status >= 500 && status < 600 {
+    return "5xx";
+  }
+  return "other";
+}
+
+fn push_log(pending: &mut Pending, capacity: Int, event: LogEvent)
+  intent "Queue a structured log event within the bounded capacity"
+  requires none
+  ensures none
+  effects none
+{
+  if pending.logs.len() < capacity {
+    pending.logs.push(event);
+  } else {
+    pending.dropped = pending.dropped + 1;
+  }
+}
+
+pub fn observe_reject(output: &Observer, reason: String, status: Int)
+  intent "Record an upload or admission rejection with a finite reason label"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  if output.port == 0 {
+    return;
+  }
+  match output.pending.acquire() {
+    Ok(guard) => {
+      let mut held = guard;
+      let pending = held.get_mut();
+      if pending.rejects.len() < output.capacity {
+        pending.rejects.push(reason.clone());
+      } else {
+        pending.dropped = pending.dropped + 1;
+      }
+      push_log(&mut pending, output.capacity, LogEvent {
+        level_warn: true,
+        msg: "upload_rejected",
+        k1: "reason",
+        v1: reason,
+        k2: "status",
+        v2: decimal(status),
+        k3: "",
+        v3: "",
+        k4: "",
+        v4: "",
+        k5: "",
+        v5: "",
+      });
+    }
+    Err(_) => {}
+  }
+}
+
+pub fn observe_conversion(output: &Observer, video_id: String, generation: Int, job_id: Int, profile: String, outcome: String, duration_secs: Float, failure: String)
+  intent "Record conversion duration, outcome counter, and correlated log"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  if output.port == 0 {
+    return;
+  }
+  match output.pending.acquire() {
+    Ok(guard) => {
+      let mut held = guard;
+      let pending = held.get_mut();
+      if pending.conversions.len() < output.capacity {
+        pending.conversions.push(ConversionSample {
+          profile: profile.clone(),
+          outcome: outcome.clone(),
+          duration_secs: duration_secs,
+        });
+      } else {
+        pending.dropped = pending.dropped + 1;
+      }
+      let is_warn = outcome != "ready";
+      let mut k5 = "";
+      if failure != "" {
+        k5 = "failure";
+      }
+      push_log(&mut pending, output.capacity, LogEvent {
+        level_warn: is_warn,
+        msg: "conversion_finished",
+        k1: "video_id",
+        v1: video_id,
+        k2: "generation",
+        v2: decimal(generation),
+        k3: "job_id",
+        v3: decimal(job_id),
+        k4: "result",
+        v4: outcome,
+        k5: k5,
+        v5: failure,
+      });
+    }
+    Err(_) => {}
+  }
+}
+
+pub fn observe_dlq(output: &Observer, video_id: String, generation: Int, reason: String)
+  intent "Record a conversion DLQ or deadline failure"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  if output.port == 0 {
+    return;
+  }
+  match output.pending.acquire() {
+    Ok(guard) => {
+      let mut held = guard;
+      let pending = held.get_mut();
+      pending.dlq_delta = pending.dlq_delta + 1;
+      push_log(&mut pending, output.capacity, LogEvent {
+        level_warn: true,
+        msg: "conversion_dlq",
+        k1: "video_id",
+        v1: video_id,
+        k2: "generation",
+        v2: decimal(generation),
+        k3: "reason",
+        v3: reason,
+        k4: "",
+        v4: "",
+        k5: "",
+        v5: "",
+      });
+    }
+    Err(_) => {}
+  }
+}
+
+pub fn observe_backlog(output: &Observer, count: Int)
+  intent "Update the observed conversion backlog gauge"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  if output.port == 0 {
+    return;
+  }
+  match output.pending.acquire() {
+    Ok(guard) => {
+      let mut held = guard;
+      let pending = held.get_mut();
+      pending.backlog = count;
+      pending.has_backlog = true;
+    }
+    Err(_) => {}
+  }
+}
+
+pub fn observe_disk_used(output: &Observer, bytes: Int)
+  intent "Update the observed private disk usage gauge"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  if output.port == 0 {
+    return;
+  }
+  match output.pending.acquire() {
+    Ok(guard) => {
+      let mut held = guard;
+      let pending = held.get_mut();
+      pending.disk_used = bytes;
+      pending.has_disk_used = true;
+    }
+    Err(_) => {}
+  }
+}
+
+pub fn observe_playback(output: &Observer, route: String, status: Int, video_id: String, generation: Int)
+  intent "Record playback response counter and correlated log"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  if output.port == 0 {
+    return;
+  }
+  match output.pending.acquire() {
+    Ok(guard) => {
+      let mut held = guard;
+      let pending = held.get_mut();
+      let class = status_class(status);
+      if pending.playbacks.len() < output.capacity {
+        pending.playbacks.push(PlaybackSample { route: route.clone(), status_class: class });
+      } else {
+        pending.dropped = pending.dropped + 1;
+      }
+      let mut k3 = "";
+      let mut v3 = "";
+      if video_id != "" {
+        k3 = "video_id";
+        v3 = video_id;
+      }
+      let mut k4 = "";
+      let mut v4 = "";
+      if generation > 0 {
+        k4 = "generation";
+        v4 = decimal(generation);
+      }
+      push_log(&mut pending, output.capacity, LogEvent {
+        level_warn: status >= 400,
+        msg: "playback_response",
+        k1: "route",
+        v1: route,
+        k2: "status",
+        v2: decimal(status),
+        k3: k3,
+        v3: v3,
+        k4: k4,
+        v4: v4,
+        k5: "",
+        v5: "",
+      });
+    }
+    Err(_) => {}
+  }
+}
+
+fn take(output: &Observer) -> Pending
+  intent "Detach queued telemetry without holding the lock during network I/O"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  match output.pending.acquire() {
+    Ok(guard) => {
+      let mut held = guard;
+      let pending = held.get_mut();
+      let batch = pending.clone();
+      pending.logs = List.new();
+      pending.rejects = List.new();
+      pending.conversions = List.new();
+      pending.playbacks = List.new();
+      pending.dlq_delta = 0;
+      pending.has_backlog = false;
+      pending.has_disk_used = false;
+      pending.dropped = 0;
+      return batch;
+    }
+    Err(_) => {
+      return empty_pending();
+    }
+  }
+}
+
+fn digits(out: &mut Bytes, n: Int, width: Int)
+  intent "Write a zero-padded calendar field"
+  requires none
+  ensures none
+  effects none
+{
+  let mut factor = 1;
+  let mut i = 1;
+  while i < width {
+    factor = factor * 10;
+    i = i + 1;
+  }
+  while factor > 0 {
+    out.push(48 + n / factor % 10);
+    factor = factor / 10;
+  }
+}
+
+fn timestamp(seconds: Int) -> String
+  intent "Convert Unix seconds to a Gregorian UTC timestamp"
+  requires none
+  ensures none
+  effects none
+{
+  let day_seconds = seconds % 86400;
+  let z = seconds / 86400 + 719468;
+  let era = z / 146097;
+  let day = z - era * 146097;
+  let year_in_era = (day - day / 1460 + day / 36524 - day / 146096) / 365;
+  let ordinal = day - (365 * year_in_era + year_in_era / 4 - year_in_era / 100);
+  let month_index = (5 * ordinal + 2) / 153;
+  let mut month = month_index - 9;
+  let mut year = year_in_era + era * 400;
+  if month_index < 10 {
+    month = month_index + 3;
+  }
+  if month <= 2 {
+    year = year + 1;
+  }
+  let mut out = Bytes.new();
+  digits(&mut out, year, 4);
+  out.push(45);
+  digits(&mut out, month, 2);
+  out.push(45);
+  digits(&mut out, ordinal - (153 * month_index + 2) / 5 + 1, 2);
+  out.push(84);
+  digits(&mut out, day_seconds / 3600, 2);
+  out.push(58);
+  digits(&mut out, day_seconds / 60 % 60, 2);
+  out.push(58);
+  digits(&mut out, day_seconds % 60, 2);
+  out.extend(&".000Z".as_bytes());
+  return out.to_string_utf8().unwrap_or("");
+}
+
+fn add_field(nodes: &mut List<JsonNode>, fields: &mut List<JsonField>, name: &String, text: &String)
+  intent "Add a non-empty string field to the structured log context"
+  requires none
+  ensures none
+  effects none
+{
+  if name != "" {
+    fields.push(JsonField.new(name.clone(), nodes.len()));
+    nodes.push(JsonNode.Str(text.clone()));
+  }
+}
+
+fn encode_log_event(item: &LogEvent, ts: &String) -> Option<Line>
+  intent "Encode a Toro operational log event with Argus"
+  requires none
+  ensures none
+  effects none
+{
+  let mut nodes = List.new();
+  let mut fields = List.new();
+  add_field(&mut nodes, &mut fields, &item.k1, &item.v1);
+  add_field(&mut nodes, &mut fields, &item.k2, &item.v2);
+  add_field(&mut nodes, &mut fields, &item.k3, &item.v3);
+  add_field(&mut nodes, &mut fields, &item.k4, &item.v4);
+  add_field(&mut nodes, &mut fields, &item.k5, &item.v5);
+  let root = nodes.len();
+  nodes.push(JsonNode.Object(fields));
+  let context = log_context(None, None, None, None, Some(JsonValue.new(nodes, root)));
+  let mut level = Level.Info;
+  if item.level_warn {
+    level = Level.Warn;
+  }
+  return match log_line(&ts, &"sigil-lantern-stream", level, &item.msg, &context) {
+    Ok(line) => Some(line),
+    Err(_) => None,
+  };
+}
+
+fn send(port: Int, line: &Line) -> Bool
+  intent "Send one NDJSON record to Argus over loopback TCP and await OK"
+  requires none
+  ensures none
+  effects net.client, task.suspend
+{
+  match net.connect(&"127.0.0.1", port) {
+    Ok(client) => {
+      let mut conn = client;
+      if conn.write_all(&line.ndjson()).is_err() {
+        return false;
+      }
+      let mut ack = Bytes.new();
+      while ack.byte_len() < 3 {
+        match conn.read(3 - ack.byte_len()) {
+          Ok(chunk) => {
+            if chunk.byte_len() == 0 {
+              return false;
+            }
+            ack.extend(&chunk);
+          }
+          Err(_) => {
+            return false;
+          }
+        }
+      }
+      return ack == "OK\n".as_bytes();
+    }
+    Err(_) => {
+      return false;
+    }
+  }
+}
+
+fn deliver(port: Int, line: &Line) -> Bool
+  intent "Bound Argus delivery latency so collector issues never stall the server"
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  return task.timeout(200, || send(port, &line)).unwrap_or(false);
+}
+
+fn flush_all(port: Int, sample: &Metric, ts: &String) -> Bool
+  intent "Deliver every sample line of a metric snapshot"
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  match sample.snapshot(&ts) {
+    Ok(lines) => {
+      let mut i = 0;
+      while i < lines.len() {
+        match lines.get(i) {
+          Some(line) => {
+            if !deliver(port, &line) {
+              return false;
+            }
+          }
+          None => {}
+        }
+        i = i + 1;
+      }
+      return true;
+    }
+    Err(_) => {
+      return false;
+    }
+  }
+}
+
+fn conversion_bounds() -> List<Float>
+  intent "Fixed histogram buckets in seconds for video conversion duration"
+  requires none
+  ensures none
+  effects none
+{
+  let mut bounds = List.new();
+  bounds.push(1.0);
+  bounds.push(5.0);
+  bounds.push(15.0);
+  bounds.push(30.0);
+  bounds.push(60.0);
+  bounds.push(120.0);
+  bounds.push(300.0);
+  bounds.push(600.0);
+  return bounds;
+}
+
+fn find_key(keys: &List<String>, target: &String) -> Int
+  intent "Locate an existing labeled metric slot"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < keys.len() {
+    match keys.get(i) {
+      Some(existing) => {
+        if existing == target {
+          return i;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn record_labeled(keys: &mut List<String>, metrics: &mut List<Metric>, key: String, name: &String, kind: MetricKind, labels: &List<Label>, value: Float)
+  intent "Record a value into a cached finite-label Argus metric"
+  requires none
+  ensures none
+  effects none
+{
+  let index = find_key(&keys, &key);
+  if index >= 0 {
+    match metrics.get_mut(index) {
+      Some(m) => {
+        let _ = m.record(value);
+      }
+      None => {}
+    }
+    return;
+  }
+  match metric(&"sigil-lantern-stream", &name, kind, &labels) {
+    Ok(created) => {
+      let mut m = created;
+      let _ = m.record(value);
+      keys.push(key);
+      metrics.push(m);
+    }
+    Err(_) => {}
+  }
+}
+
+fn flush_list(port: Int, metrics: &List<Metric>, ts: &String) -> Bool
+  intent "Deliver snapshots for all metrics in a labeled collection"
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  let mut i = 0;
+  while i < metrics.len() {
+    match metrics.get(i) {
+      Some(m) => {
+        if !flush_all(port, &m, &ts) {
+          return false;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn worker(output: &Observer, mut_dlq: Metric, mut_backlog: Metric, mut_disk: Metric, mut_losses: Metric) -> Int
+  intent "Drain telemetry asynchronously and skip safely when Argus is unreachable"
+  requires none
+  ensures none
+  effects clock, net.client, task
+{
+  let mut dlq = mut_dlq;
+  let mut backlog = mut_backlog;
+  let mut disk = mut_disk;
+  let mut losses = mut_losses;
+  let mut reject_keys = List.new();
+  let mut reject_metrics = List.new();
+  let mut conv_count_keys = List.new();
+  let mut conv_count_metrics = List.new();
+  let mut conv_hist_keys = List.new();
+  let mut conv_hist_metrics = List.new();
+  let mut playback_keys = List.new();
+  let mut playback_metrics = List.new();
+  let mut last = 0 - 1;
+  let mut dirty = false;
+  while true {
+    task.sleep(100);
+    match clock.unix_seconds() {
+      Some(seconds) => {
+        let ts = timestamp(seconds);
+        let batch = take(&output);
+        let mut i = 0;
+        while i < batch.rejects.len() {
+          match batch.rejects.get(i) {
+            Some(reason) => {
+              let mut labels = List.new();
+              labels.push(label("reason", reason.clone()));
+              record_labeled(&mut reject_keys, &mut reject_metrics, reason.clone(), &"toro_upload_rejected_total", MetricKind.Counter, &labels, 1.0);
+              dirty = true;
+            }
+            None => {}
+          }
+          i = i + 1;
+        }
+        i = 0;
+        while i < batch.conversions.len() {
+          match batch.conversions.get(i) {
+            Some(sample) => {
+              let mut count_labels = List.new();
+              count_labels.push(label("profile", sample.profile.clone()));
+              count_labels.push(label("result", sample.outcome.clone()));
+              let count_key = sample.profile.as_bytes().concat(&":".as_bytes()).concat(&sample.outcome.as_bytes()).to_string_utf8().unwrap_or("");
+              record_labeled(&mut conv_count_keys, &mut conv_count_metrics, count_key, &"toro_conversion_total", MetricKind.Counter, &count_labels, 1.0);
+              let mut hist_labels = List.new();
+              hist_labels.push(label("profile", sample.profile.clone()));
+              record_labeled(&mut conv_hist_keys, &mut conv_hist_metrics, sample.profile.clone(), &"toro_conversion_seconds", MetricKind.Histogram(conversion_bounds()), &hist_labels, sample.duration_secs);
+              dirty = true;
+            }
+            None => {}
+          }
+          i = i + 1;
+        }
+        i = 0;
+        while i < batch.playbacks.len() {
+          match batch.playbacks.get(i) {
+            Some(sample) => {
+              let mut labels = List.new();
+              labels.push(label("route", sample.route.clone()));
+              labels.push(label("status", sample.status_class.clone()));
+              let key = sample.route.as_bytes().concat(&":".as_bytes()).concat(&sample.status_class.as_bytes()).to_string_utf8().unwrap_or("");
+              record_labeled(&mut playback_keys, &mut playback_metrics, key, &"toro_playback_responses_total", MetricKind.Counter, &labels, 1.0);
+              dirty = true;
+            }
+            None => {}
+          }
+          i = i + 1;
+        }
+        if batch.dlq_delta > 0 {
+          let _ = dlq.record(to_float(batch.dlq_delta));
+          dirty = true;
+        }
+        if batch.has_backlog {
+          let _ = backlog.record(to_float(batch.backlog));
+          dirty = true;
+        }
+        if batch.has_disk_used {
+          let _ = disk.record(to_float(batch.disk_used));
+          dirty = true;
+        }
+        let mut dropped = batch.dropped;
+        let mut healthy = true;
+        i = 0;
+        while i < batch.logs.len() {
+          match batch.logs.get(i) {
+            Some(item) => {
+              if healthy {
+                match encode_log_event(&item, &ts) {
+                  Some(line) => {
+                    healthy = deliver(output.port, &line);
+                  }
+                  None => {
+                    healthy = false;
+                  }
+                }
+              }
+              if !healthy {
+                dropped = dropped + 1;
+              }
+            }
+            None => {}
+          }
+          i = i + 1;
+        }
+        if dropped > 0 {
+          let _ = losses.record(to_float(dropped));
+          dirty = true;
+        }
+        if dirty && healthy && seconds >= last + 1 {
+          last = seconds;
+          let ok1 = flush_all(output.port, &losses, &ts);
+          let ok2 = ok1 && flush_all(output.port, &dlq, &ts);
+          let ok3 = ok2 && flush_all(output.port, &backlog, &ts);
+          let ok4 = ok3 && flush_all(output.port, &disk, &ts);
+          let ok5 = ok4 && flush_list(output.port, &reject_metrics, &ts);
+          let ok6 = ok5 && flush_list(output.port, &conv_count_metrics, &ts);
+          let ok7 = ok6 && flush_list(output.port, &conv_hist_metrics, &ts);
+          let ok8 = ok7 && flush_list(output.port, &playback_metrics, &ts);
+          dirty = !ok8;
+        }
+      }
+      None => {}
+    }
+  }
+  return 0;
+}
+
+pub fn run_observer(output: &Observer) -> Result<Int, Int>
+  intent "Run the background Argus sender when TORO_ARGUS_PORT is enabled"
+  requires none
+  ensures none
+  effects clock, net.client, task
+{
+  if output.port == 0 {
+    return Ok(0);
+  }
+  let dlq = metric(&"sigil-lantern-stream", &"toro_conversion_dlq_total", MetricKind.Counter, &List.new()).map_err(|error| 1)?;
+  let backlog = metric(&"sigil-lantern-stream", &"toro_conversion_backlog", MetricKind.Gauge, &List.new()).map_err(|error| 1)?;
+  let disk = metric(&"sigil-lantern-stream", &"toro_disk_used_bytes", MetricKind.Gauge, &List.new()).map_err(|error| 1)?;
+  let losses = metric(&"sigil-lantern-stream", &"toro_telemetry_dropped_total", MetricKind.Counter, &List.new()).map_err(|error| 1)?;
+  return Ok(worker(&output, dlq, backlog, disk, losses));
+}

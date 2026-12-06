@@ -20,7 +20,7 @@ YouTube のような動画配信プラットフォームを提供する、Sigil 
 
 ## 状態
 
-ADR 0080 決定 9 の第1段「契約と状態機械」と第2段「投稿とカタログ」は完了済み。第3段「実ワーカーで変換」は進行中。完了には、対応版の Herald と sigil-container を使った実 OCI ランタイムでの通し試験が必要。第4段「HLS 公開と再生」は Toro 側の実装を追加。段の完了には HLS MIME と保存禁止ヘッダーに対応した sigix との通し試験が必要。
+ADR 0080 決定 9 の第1段「契約と状態機械」〜第4段「HLS 公開と再生」は完了済み。第5段「通しの配備」では、`argus-observe` への観測送出、通し試験（`tests/stage5.sh`）、実測に基づく制約・運用注記の記録を実装した。なお、`sigil-shield-tls` の常駐後段中継 CLI 未実装と `sigix` の PROXY protocol v2 未対応の 2 点は依存部品側の契約ギャップとして残っており、試験では最小の橋渡しを挟んで確認している（詳細は [docs/DEPLOY.md](docs/DEPLOY.md)）。
 
 ## 第1段の契約試験
 
@@ -231,3 +231,15 @@ SIGIL=/path/to/sigil TORO_TEST_SIGIX=/path/to/sigix \
 
 未対応版の上限・転送・公開前後の 404 を先行確認するには `TORO_TEST_SIGIX_LEGACY=1` を指定する。
 このモードでは MIME と保存禁止ヘッダーの合格判定を省く。
+
+## 第5段の通しの配備と観測
+
+入口経路（`sigil-atlas-dns` → `sigil-shield-tls` → `sigil-aegis-waf` → `sigix` → `toro`）と `sigil-argus-observe` による観測を束ねた配備手順、実測に基づく受入上限・資源予算、運用注記、および依存部品の既知の契約ギャップは [docs/DEPLOY.md](docs/DEPLOY.md) にまとめた。
+
+- 起動順序: `argus-observe` → `toro`（`TORO_ARGUS_PORT` を指定するとループバックの収集口へ構造化ログとメトリクスを送出。未設定・0・収集口停止時でも本体は継続動作）→ `sigix` → `aegis-waf` → `shield-tls` → `atlas-dns`
+- 通し確認:
+
+```sh
+SIGIL=/path/to/sigil ./tests/stage5.sh
+```
+

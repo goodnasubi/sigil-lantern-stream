@@ -10,6 +10,10 @@ use rune_auth.hex;
 use toro_hls.Delivery;
 use toro_hls.source;
 use toro_hls.valid_hls;
+use toro_observability.Observer;
+use toro_observability.observe_backlog;
+use toro_observability.observe_conversion;
+use toro_observability.observe_dlq;
 use toro_store.Input;
 use toro_store.get_input;
 use toro_store.get_video;
@@ -86,37 +90,54 @@ fn input_at(inputs: &List<Input>, i: Int) -> Result<Input, DbError>
   };
 }
 
-pub fn expire_batch(database: &mut Database, after: &Bytes, wall: Int, work_seconds: Int) -> Result<Bytes, DbError>
+pub fn expire_batch(database: &mut Database, after: &Bytes, wall: Int, work_seconds: Int, observer: &Observer) -> Result<Bytes, DbError>
   intent "Initialize legacy deadlines and reclaim expired work even when Herald is unavailable"
   requires none
   ensures none
-  effects fs
+  effects fs, task.share, task.suspend
 {
   let inputs = input_batch(&mut database, &after)?;
   let mut i = 0;
   let mut cursor = Bytes.new();
+  let mut active_count = 0;
   while i < inputs.len() {
     let input = input_at(&inputs, i)?;
     cursor = input.id.clone();
-    if active(&input) && (input.work_deadline == 0 || wall >= input.work_deadline) {
-      let mut video = get_video(&mut database, &input.id)?.ok_or(DbError.Corrupt("Missing conversion video"))?;
-      let attempt = video.attempt.clone();
-      let mut updated = input.clone();
-      if input.work_deadline == 0 {
-        updated.work_deadline = wall + work_seconds;
-        updated.dispatch_pending = true;
+    if active(&input) {
+      if input.work_deadline == 0 || wall >= input.work_deadline {
+        let mut video = get_video(&mut database, &input.id)?.ok_or(DbError.Corrupt("Missing conversion video"))?;
+        let attempt = video.attempt.clone();
+        let mut updated = input.clone();
+        let mut expired = false;
+        if input.work_deadline == 0 {
+          updated.work_deadline = wall + work_seconds;
+          updated.dispatch_pending = true;
+          active_count = active_count + 1;
+        } else {
+          updated.processing = Processing.Failed;
+          updated.failure = "processing_deadline";
+          updated.dispatch_pending = false;
+          video.processing = Processing.Failed;
+          video.attempt = Bytes.new();
+          video.updated_at = wall;
+          expired = true;
+        }
+        if save_work(&mut database, &video, &updated, &input, &attempt)? && expired {
+          let video_id = hex(&input.id).to_string_utf8().unwrap_or("");
+          let mut profile = "mp4";
+          if input.profile == 2 {
+            profile = "hls";
+          }
+          observe_dlq(&observer, video_id.clone(), input.generation, "processing_deadline");
+          observe_conversion(&observer, video_id, input.generation, 0, profile, "expired", to_float(work_seconds), "processing_deadline");
+        }
       } else {
-        updated.processing = Processing.Failed;
-        updated.failure = "processing_deadline";
-        updated.dispatch_pending = false;
-        video.processing = Processing.Failed;
-        video.attempt = Bytes.new();
-        video.updated_at = wall;
+        active_count = active_count + 1;
       }
-      let _ = save_work(&mut database, &video, &updated, &input, &attempt)?;
     }
     i = i + 1;
   }
+  observe_backlog(&observer, active_count);
   if inputs.len() < 64 {
     return Ok(Bytes.new());
   }
@@ -149,11 +170,11 @@ fn pending(database: &mut Database, cursor: &Bytes, wall: Int) -> Result<HttpRes
   return Ok(worker_response(204, Bytes.new()));
 }
 
-pub fn command(database: &mut Database, operation: &String, body: &Bytes, wall: Int, monotonic: Int, work_seconds: Int, delivery_config: &Delivery) -> Result<HttpResponse, DbError>
+pub fn command(database: &mut Database, operation: &String, body: &Bytes, wall: Int, monotonic: Int, work_seconds: Int, delivery_config: &Delivery, observer: &Observer) -> Result<HttpResponse, DbError>
   intent "Apply private dispatch, lease and result commands against the current generation"
   requires none
   ensures none
-  effects fs
+  effects fs, task.share, task.suspend
 {
   if operation == "pending" {
     return pending(&mut database, &body, wall);
@@ -181,6 +202,7 @@ pub fn command(database: &mut Database, operation: &String, body: &Bytes, wall: 
   }
   let input = found.ok_or(DbError.Corrupt("Missing conversion input"))?;
   let mut video = get_video(&mut database, &id)?.ok_or(DbError.Corrupt("Missing conversion video"))?;
+  let started_at = video.updated_at;
   let attempt = video.attempt.clone();
   let mut updated = input.clone();
   let mut outcome = Bytes.new();
@@ -272,7 +294,28 @@ pub fn command(database: &mut Database, operation: &String, body: &Bytes, wall: 
       }
     }
   }
+  let mut finish_job = 0;
+  if operation == "finish" {
+    finish_job = u63(&attempt, 24);
+  }
   if save_work(&mut database, &video, &updated, &input, &attempt)? {
+    if operation == "finish" {
+      let video_id = hex(&input.id).to_string_utf8().unwrap_or("");
+      let mut profile = "mp4";
+      if input.profile == 2 {
+        profile = "hls";
+      }
+      let mut conv_outcome = "ready";
+      if updated.processing == Processing.Failed {
+        conv_outcome = "failed";
+        observe_dlq(&observer, video_id.clone(), input.generation, updated.failure.clone());
+      }
+      let mut elapsed = wall - started_at;
+      if elapsed < 0 {
+        elapsed = 0;
+      }
+      observe_conversion(&observer, video_id, input.generation, finish_job, profile, conv_outcome, to_float(elapsed), updated.failure.clone());
+    }
     return Ok(worker_response(200, outcome));
   }
   return Ok(worker_response(409, Bytes.new()));

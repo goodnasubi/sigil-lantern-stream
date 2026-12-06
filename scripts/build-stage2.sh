@@ -26,9 +26,20 @@ fetch_pinned() {
 db=${SIGIL_DB_CORE:-"$scratch/sigil-db"}
 rune=${SIGIL_RUNE_AUTH:-"$scratch/rune-auth"}
 stash=${SIGIL_STASH_KV:-"$scratch/stash-kv"}
+argus=${SIGIL_ARGUS_OBSERVE:-""}
+if [ -z "$argus" ]; then
+  if [ -f "/home/antigravity/goodnasubi/sigil-argus-observe/argus_observe.sigil" ]; then
+    argus="/home/antigravity/goodnasubi/sigil-argus-observe"
+  else
+    argus="$scratch/argus-observe"
+  fi
+fi
 fetch_pinned "$db" https://github.com/goodnasubi/sigil-db.git 9483e36f08c35bfc62b3beeb008a531887506037
 fetch_pinned "$rune" https://github.com/goodnasubi/sigil-rune-auth.git 1aa36a7b571dd6ef1c211edb9514d6398c7d593d
 fetch_pinned "$stash" https://github.com/goodnasubi/sigil-stash-kv.git 860185225ca88beea5a1d45e6ebde94cc4c4162d
+if [ ! -f "$argus/argus_observe.sigil" ]; then
+  fetch_pinned "$argus" https://github.com/goodnasubi/sigil-argus-observe.git 113aeed4932d841d752d752e77dc767ed6b4c886
+fi
 
 # The compiler resolves modules only under its source root.
 root=$scratch/root
@@ -36,6 +47,7 @@ mkdir -p "$root/stash"
 cp -R "$db/db" "$root/db"
 cp "$rune"/sigil/rune*.sigil "$root/"
 cp "$stash"/stash/*.sigil "$root/stash/"
+cp "$argus/argus_observe.sigil" "$root/"
 cp "$repo"/contract.sigil "$repo"/toro_*.sigil "$root/"
 
 if [ "${TORO_STAGE3:-0}" = 1 ]; then

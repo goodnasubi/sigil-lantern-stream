@@ -28,17 +28,25 @@ use rune_users.UserStore;
 use rune_users.open_users;
 use stash.persistent.PersistentStore;
 use stash.persistent.open_persistent;
+use toro_catalog.id_text;
 use toro_catalog.metadata;
 use toro_catalog.page_json;
 use toro_catalog.params;
 use toro_catalog.parse_id;
 use toro_catalog.public_cursor;
+use toro_catalog.quoted;
 use toro_catalog.video_json;
 use toro_conversion.command;
 use toro_conversion.expire_batch;
 use toro_conversion.worker_response;
 use toro_hls.Delivery;
 use toro_hls.delivery_config;
+use toro_observability.Observer;
+use toro_observability.observe_disk_used;
+use toro_observability.observe_playback;
+use toro_observability.observe_reject;
+use toro_observability.observer;
+use toro_observability.run_observer;
 use toro_page.browse_page;
 use toro_page.browse_script;
 use toro_page.player_script;
@@ -93,6 +101,7 @@ struct Service {
   worker_key: Bytes,
   operator_key: Bytes,
   delivery: Delivery,
+  observer: Observer,
 }
 
 fn authorized(service: &mut Service, request: &HttpRequest) -> Result<Bytes, Int>
@@ -254,31 +263,51 @@ fn upload_request(service: &mut Service, worker: &Option<TcpListener>, stream: &
 {
   let actor = authorized(&mut service, &message.request);
   if actor.is_err() {
-    return Ok(failure(error_status(&actor, 401), &"posting_denied"));
+    let status = error_status(&actor, 401);
+    observe_reject(&service.observer, "auth", status);
+    return Ok(failure(status, &"posting_denied"));
   }
   if one_header(&message.request, &"origin") != Some(service.origin.as_bytes()) {
+    observe_reject(&service.observer, "origin", 403);
     return Ok(failure(403, &"origin_denied"));
   }
   if one_header(&message.request, &"content-type") != Some("video/mp4".as_bytes()) {
+    observe_reject(&service.observer, "content_type", 415);
     return Ok(failure(415, &"expected_mp4"));
   }
   if message.size == 0 {
+    observe_reject(&service.observer, "empty", 400);
     return Ok(failure(400, &"empty_upload"));
   }
   let operation = parse_id(&one_header(&message.request, &"upload-operation").unwrap_or(Bytes.new()));
   if operation.is_none() {
+    observe_reject(&service.observer, "operation", 400);
     return Ok(failure(400, &"invalid_operation"));
   }
   let now = monotonic_ms().ok_or(DbError.Io("Monotonic clock unavailable"))?;
   let wall = now_unix().ok_or(DbError.Io("Wall clock unavailable"))?;
   let owner = actor.unwrap_or(Bytes.new());
-  return match admit(&mut service.database, &service.upload, &id, &owner, operation.unwrap_or(Bytes.new()), message.size, now, wall)? {
-    Admission.Accepted(active) => receive_file(&mut service, &worker, &stream, &message, &active),
-    Admission.Missing => Ok(failure(404, &"video_not_found")),
-    Admission.Conflict => Ok(failure(409, &"conflicting_upload")),
-    Admission.TooLarge => Ok(failure(413, &"payload_too_large")),
-    Admission.NoSpace => Ok(failure(507, &"disk_limit")),
-  };
+  match admit(&mut service.database, &service.upload, &id, &owner, operation.unwrap_or(Bytes.new()), message.size, now, wall)? {
+    Admission.Accepted(active) => {
+      return receive_file(&mut service, &worker, &stream, &message, &active);
+    }
+    Admission.Missing => {
+      observe_reject(&service.observer, "not_found", 404);
+      return Ok(failure(404, &"video_not_found"));
+    }
+    Admission.Conflict => {
+      observe_reject(&service.observer, "conflict", 409);
+      return Ok(failure(409, &"conflicting_upload"));
+    }
+    Admission.TooLarge => {
+      observe_reject(&service.observer, "too_large", 413);
+      return Ok(failure(413, &"payload_too_large"));
+    }
+    Admission.NoSpace => {
+      observe_reject(&service.observer, "disk_limit", 507);
+      return Ok(failure(507, &"disk_limit"));
+    }
+  }
 }
 
 fn catalog(service: &mut Service, request: &HttpRequest, management: Bool) -> Result<HttpResponse, DbError>
@@ -405,9 +434,8 @@ fn delivery_request(service: &mut Service, request: &HttpRequest, id: &Bytes, ac
           body.extend(&",\"hls_ready\":true".as_bytes());
         }
         if current.failure != "" {
-          body.extend(&",\"failure\":\"".as_bytes());
-          body.extend(&current.failure.as_bytes());
-          body.push(34);
+          body.extend(&",\"failure\":".as_bytes());
+          body.extend(&quoted(&current.failure));
         }
       }
       None => {}
@@ -454,12 +482,15 @@ fn delivery_route(service: &mut Service, request: &HttpRequest, id: &Option<Byte
   intent "Expose published playback and owner-only publication endpoints"
   requires none
   ensures none
-  effects clock, fs
+  effects clock, fs, task.share, task.suspend
 {
   let path = request.path();
   let method = request.method();
   if method == "GET" {
-    if path == "/".as_bytes() { return Ok(Some(browse_page(false))); }
+    if path == "/".as_bytes() {
+      observe_playback(&service.observer, "browse", 200, "", 0);
+      return Ok(Some(browse_page(false)));
+    }
     if path == "/manage".as_bytes() { return Ok(Some(browse_page(true))); }
     if path == "/browse.js".as_bytes() { return Ok(Some(browse_script())); }
     if path == "/player.js".as_bytes() { return Ok(Some(player_script())); }
@@ -470,6 +501,7 @@ fn delivery_route(service: &mut Service, request: &HttpRequest, id: &Option<Byte
           match get_video(&mut service.database, &video_id)? {
             Some(video) => {
               if video.publication == Publication.Published && video.published_generation > 0 {
+                observe_playback(&service.observer, "watch", 200, id_text(&video.id), video.published_generation);
                 return Ok(Some(watch_page(&master_url(&video))));
               }
             }
@@ -478,6 +510,7 @@ fn delivery_route(service: &mut Service, request: &HttpRequest, id: &Option<Byte
         }
         None => {}
       }
+      observe_playback(&service.observer, "watch", 404, "", 0);
       return Ok(Some(failure(404, &"not_found")));
     }
   }
@@ -558,7 +591,7 @@ fn conversion_request(service: &mut Service, stream: &TcpStream, message: &Messa
   intent "Serve only conversion commands on the separate loopback listener"
   requires none
   ensures none
-  effects clock, fs, net.server, task.spawn, task.suspend
+  effects clock, fs, net.server, task.share, task.spawn, task.suspend
 {
   let path = message.request.path();
   let method = message.request.method();
@@ -580,7 +613,7 @@ fn conversion_request(service: &mut Service, stream: &TcpStream, message: &Messa
       Ok(body) => {
         let wall = now_unix().ok_or(DbError.Io("Wall clock unavailable"))?;
         let monotonic = monotonic_ms().ok_or(DbError.Io("Monotonic clock unavailable"))?;
-        return command(&mut service.database, &operation, &body, wall, monotonic, service.upload.work_seconds, &service.delivery);
+        return command(&mut service.database, &operation, &body, wall, monotonic, service.upload.work_seconds, &service.delivery, &service.observer);
       }
       Err(status) => {
         return Ok(worker_response(status, Bytes.new()));
@@ -707,10 +740,18 @@ fn serve(listener: &TcpListener, worker: &Option<TcpListener>, service: &mut Ser
     if monotonic >= next_scan {
       let now = now_unix().ok_or(DbError.Io("Wall clock unavailable"))?;
       let _ = recover(&mut service.database, &service.upload, monotonic, now)?;
-      conversion_cursor = expire_batch(&mut service.database, &conversion_cursor, now, service.upload.work_seconds)?;
+      conversion_cursor = expire_batch(&mut service.database, &conversion_cursor, now, service.upload.work_seconds, &service.observer)?;
       if service.delivery.limit > 0 {
-        publication_cursor = reconcile_delivery(&mut service.database, &service.delivery, &publication_cursor, now, false)?;
+        match reconcile_delivery(&mut service.database, &service.delivery, &publication_cursor, now, false) {
+          Ok(next_cursor) => {
+            publication_cursor = next_cursor;
+          }
+          Err(_) => {
+            publication_cursor = Bytes.new();
+          }
+        }
       }
+      observe_disk_used(&service.observer, service.upload.used);
       let _ = retry_pending_logouts(&mut service.sessions, &mut service.pending);
       let _ = checkpoint_if_needed(&mut service.database)?;
       let _ = checkpoint_if_needed(&mut service.users.database)?;
@@ -842,7 +883,7 @@ fn run() -> Result<Bool, String>
   intent "Open real dependencies, reconcile persisted attempts, then start the local HTTP service"
   requires none
   ensures none
-  effects clock, console, env, fs, net.server, random, task
+  effects clock, console, env, fs, net.client, net.server, random, task
 {
   let data = env.get(&"TORO_DATA").unwrap_or("");
   let origin = env.get(&"TORO_ORIGIN").unwrap_or("");
@@ -902,10 +943,15 @@ fn run() -> Result<Bool, String>
   let mut upload = uploads(media, effective_body_limit(&limits), time_ms, disk_bytes, used, work_seconds);
   let wall = now_unix().ok_or("Wall clock unavailable")?;
   let _ = recover(&mut database, &upload, 9223372036854775807, wall).map_err(|error| "Could not reconcile receives")?;
+  let argus_port = env.get(&"TORO_ARGUS_PORT").unwrap_or("0").parse_int().unwrap_or(-1);
+  if argus_port < 0 || argus_port > 65535 {
+    return Err("Invalid TORO_ARGUS_PORT");
+  }
+  let obs = observer(argus_port, 256);
   let mut conversion_cursor = Bytes.new();
   let mut reconciling = true;
   while reconciling {
-    conversion_cursor = expire_batch(&mut database, &conversion_cursor, wall, work_seconds).map_err(|error| "Could not reconcile conversions")?;
+    conversion_cursor = expire_batch(&mut database, &conversion_cursor, wall, work_seconds, &obs).map_err(|error| "Could not reconcile conversions")?;
     let _ = checkpoint_if_needed(&mut database).map_err(|error| "Could not checkpoint conversion recovery")?;
     reconciling = conversion_cursor.byte_len() != 0;
   }
@@ -933,13 +979,23 @@ fn run() -> Result<Bool, String>
   }
   let mut auth_config = default_http_config(origin.clone(), List.new());
   auth_config.trusted_proxies = List.new();
-  let mut service = Service { database: database, users: users, sessions: sessions, pending: new_pending_logouts(), gate: gate, auth: new_http_service(auth_config), origin: origin, posters: posters, upload: upload, worker_key: worker_key, operator_key: operator_key, delivery: delivery };
+  let obs_bg = obs.clone();
+  let mut service = Service { database: database, users: users, sessions: sessions, pending: new_pending_logouts(), gate: gate, auth: new_http_service(auth_config), origin: origin, posters: posters, upload: upload, worker_key: worker_key, operator_key: operator_key, delivery: delivery, observer: obs };
   let listener = net.listen(&"127.0.0.1", port, 64).map_err(|error| "Could not listen")?;
   let mut worker = None;
   if service.worker_key.byte_len() != 0 || service.operator_key.byte_len() != 0 {
     worker = Some(net.listen(&"127.0.0.1", worker_port, 8).map_err(|error| "Could not listen for conversion commands")?);
   }
   console.log(&listener.local_port());
+  if argus_port > 0 {
+    return task.roots(2, |g| {
+      let sender = g.reserve();
+      sender.start(obs_bg.clone(), move |worker_obs| {
+        let _ = run_observer(&worker_obs);
+      }, move |worker_obs| {});
+      return serve(&listener, &worker, &mut service).map_err(|error| "Toro service stopped");
+    });
+  }
   return serve(&listener, &worker, &mut service).map_err(|error| "Toro service stopped");
 }
 
@@ -947,7 +1003,7 @@ pub fn main() -> Int
   intent "Run Toro and report startup or storage failure without exposing request data"
   requires none
   ensures none
-  effects clock, console, env, fs, net.server, process, random, task
+  effects clock, console, env, fs, net.client, net.server, process, random, task
 {
   match run() {
     Ok(_) => {
