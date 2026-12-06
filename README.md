@@ -20,7 +20,7 @@ YouTube のような動画配信プラットフォームを提供する、Sigil 
 
 ## 状態
 
-ADR 0080 決定 9 の第1段「契約と状態機械」〜第4段「HLS 公開と再生」は完了済み。第5段「通しの配備」では、`argus-observe` への観測送出、通し試験（`tests/stage5.sh`）、実測に基づく制約・運用注記の記録を実装した。なお、`sigil-shield-tls` の常駐後段中継 CLI 未実装と `sigix` の PROXY protocol v2 未対応の 2 点は依存部品側の契約ギャップとして残っており、試験では最小の橋渡しを挟んで確認している（詳細は [docs/DEPLOY.md](docs/DEPLOY.md)）。
+ADR 0080 決定 9 の第1段「契約と状態機械」〜第4段「HLS 公開と再生」は完了済み。第5段「通しの配備」では、`argus-observe` への観測送出、通し試験（`tests/stage5.sh`）、実測に基づく制約・運用注記の記録を実装した。なお、`sigil-shield-tls` の常駐後段中継 CLI 未実装は依存部品側の契約ギャップとして残っており、試験では既存の相互運用サーバーで確認している。`sigix` は PROXY protocol v2 に対応した版（`sigix` の PR #10 以降）を使い、`aegis-waf` から直接接続する（詳細は [docs/DEPLOY.md](docs/DEPLOY.md)）。
 
 ## 第1段の契約試験
 
