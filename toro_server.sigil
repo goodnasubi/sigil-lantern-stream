@@ -2,6 +2,8 @@ module toro_server
   targets server
   trust base
 
+use contract.Processing;
+use contract.Publication;
 use contract.effective_body_limit;
 use contract.upload_limits;
 use db.database.Database;
@@ -10,6 +12,7 @@ use db.error.DbError;
 use rune_auth.user_subject;
 use rune_http.HttpService;
 use rune_http.check_csrf;
+use rune_http.decimal;
 use rune_http.default_http_config;
 use rune_http.extract_session_id;
 use rune_http.handle_auth_request;
@@ -34,8 +37,20 @@ use toro_catalog.video_json;
 use toro_conversion.command;
 use toro_conversion.expire_batch;
 use toro_conversion.worker_response;
+use toro_hls.Delivery;
+use toro_hls.delivery_config;
+use toro_page.browse_page;
+use toro_page.browse_script;
+use toro_page.player_script;
 use toro_page.post_page;
 use toro_page.post_script;
+use toro_page.watch_page;
+use toro_publish.master_url;
+use toro_publish.publication_action;
+use toro_publish.reconcile_delivery;
+use toro_store.distribution;
+use toro_store.get_input;
+use toro_store.get_video;
 use toro_store.open;
 use toro_store.original_usage;
 use toro_store.owner_page;
@@ -77,6 +92,7 @@ struct Service {
   upload: Uploads,
   worker_key: Bytes,
   operator_key: Bytes,
+  delivery: Delivery,
 }
 
 fn authorized(service: &mut Service, request: &HttpRequest) -> Result<Bytes, Int>
@@ -359,6 +375,133 @@ fn body_request(stream: &TcpStream, message: &Message) -> Result<HttpRequest, In
   return full_request(&message, &body);
 }
 
+fn delivery_request(service: &mut Service, request: &HttpRequest, id: &Bytes, action: &String) -> Result<HttpResponse, DbError>
+  intent "Authorize video management with Rune session, posting permission, owner and same-origin CSRF"
+  requires none
+  ensures none
+  effects clock, fs
+{
+  let actor = authorized(&mut service, &request);
+  if actor.is_err() {
+    return Ok(failure(error_status(&actor, 401), &"posting_denied"));
+  }
+  let record = owned_video(&mut service.database, &id, &actor.unwrap_or(Bytes.new()))?;
+  if record.is_none() {
+    return Ok(failure(404, &"video_not_found"));
+  }
+  let video = record.ok_or(DbError.Corrupt("Missing management video"))?;
+  let input = get_input(&mut service.database, &id)?;
+  if action == "detail" {
+    let distribution_record = distribution(&mut service.database, &id)?;
+    let mut body = video_json(&video, true);
+    body = body.slice(0, body.byte_len() - 1).unwrap_or(Bytes.new());
+    body.extend(&",\"retained_generation\":".as_bytes());
+    body.extend(&decimal(distribution_record.retained).as_bytes());
+    match input {
+      Some(current) => {
+        body.extend(&",\"generation\":".as_bytes());
+        body.extend(&decimal(current.generation).as_bytes());
+        if current.profile == 2 && current.processing == Processing.Ready {
+          body.extend(&",\"hls_ready\":true".as_bytes());
+        }
+        if current.failure != "" {
+          body.extend(&",\"failure\":\"".as_bytes());
+          body.extend(&current.failure.as_bytes());
+          body.push(34);
+        }
+      }
+      None => {}
+    }
+    body.push(125);
+    return Ok(respond_video(200, body));
+  }
+  if one_header(&request, &"origin") != Some(service.origin.as_bytes()) {
+    return Ok(failure(403, &"origin_denied"));
+  }
+  match check_csrf(&request, &service.origin) {
+    Err(response) => { return Ok(response); }
+    Ok(_) => {}
+  }
+  let query = request.query();
+  let mut generation = 0;
+  if query.byte_len() != 0 {
+    if action != "publish" || query.slice(0, 11).unwrap_or(Bytes.new()) != "generation=".as_bytes() {
+      return Ok(failure(400, &"invalid_generation"));
+    }
+    generation = query.slice(11, query.byte_len()).unwrap_or(Bytes.new()).to_string_utf8().unwrap_or("").parse_int().unwrap_or(0);
+    if generation <= 0 {
+      return Ok(failure(400, &"invalid_generation"));
+    }
+  }
+  let wall = now_unix().ok_or(DbError.Io("Wall clock unavailable"))?;
+  let status = publication_action(&mut service.database, &service.delivery, video, &action, generation, wall)?;
+  if status == 204 {
+    if action == "delete" {
+      match input {
+        Some(current) => { service.upload.used = service.upload.used - current.size; }
+        None => {}
+      }
+    }
+    return Ok(HttpResponse.new(204, Bytes.new()).with_header(&"cache-control", &"no-store".as_bytes()));
+  }
+  if status == 503 {
+    return Ok(failure(503, &"delivery_unavailable"));
+  }
+  return Ok(failure(409, &"publication_conflict"));
+}
+
+fn delivery_route(service: &mut Service, request: &HttpRequest, id: &Option<Bytes>) -> Result<Option<HttpResponse>, DbError>
+  intent "Expose published playback and owner-only publication endpoints"
+  requires none
+  ensures none
+  effects clock, fs
+{
+  let path = request.path();
+  let method = request.method();
+  if method == "GET" {
+    if path == "/".as_bytes() { return Ok(Some(browse_page(false))); }
+    if path == "/manage".as_bytes() { return Ok(Some(browse_page(true))); }
+    if path == "/browse.js".as_bytes() { return Ok(Some(browse_script())); }
+    if path == "/player.js".as_bytes() { return Ok(Some(player_script())); }
+    if path.slice(0, 7).unwrap_or(Bytes.new()) == "/watch/".as_bytes() {
+      let requested = parse_id(&path.slice(7, path.byte_len()).unwrap_or(Bytes.new()));
+      match requested {
+        Some(video_id) => {
+          match get_video(&mut service.database, &video_id)? {
+            Some(video) => {
+              if video.publication == Publication.Published && video.published_generation > 0 {
+                return Ok(Some(watch_page(&master_url(&video))));
+              }
+            }
+            None => {}
+          }
+        }
+        None => {}
+      }
+      return Ok(Some(failure(404, &"not_found")));
+    }
+  }
+  match id {
+    Some(video_id) => {
+      if method == "GET" { return Ok(Some(delivery_request(&mut service, &request, &video_id, &"detail")?)); }
+      if method == "DELETE" { return Ok(Some(delivery_request(&mut service, &request, &video_id, &"delete")?)); }
+    }
+    None => {}
+  }
+  if method == "POST" {
+    let suffix = path.slice(44, path.byte_len()).unwrap_or(Bytes.new());
+    if suffix == "/publish".as_bytes() || suffix == "/unpublish".as_bytes() {
+      match route_id(&path.slice(0, 44).unwrap_or(Bytes.new())) {
+        Some(video_id) => {
+          return Ok(Some(delivery_request(&mut service, &request, &video_id, &suffix.slice(1, suffix.byte_len()).unwrap_or(Bytes.new()).to_string_utf8().unwrap_or(""))?));
+        }
+        None => {}
+      }
+    }
+  }
+  return Ok(None);
+}
+
 fn dispatch(service: &mut Service, worker: &Option<TcpListener>, stream: &TcpStream, message: &Message) -> Result<HttpResponse, DbError>
   intent "Route one request, keeping connection and body buffering within a single service slot"
   requires none
@@ -368,6 +511,12 @@ fn dispatch(service: &mut Service, worker: &Option<TcpListener>, stream: &TcpStr
   let path = message.request.path();
   let method = message.request.method();
   let id = route_id(&path);
+  if service.delivery.limit > 0 && message.size == 0 {
+    match delivery_route(&mut service, &message.request, &id)? {
+      Some(response) => { return Ok(response); }
+      None => {}
+    }
+  }
   if method == "PUT" && id.is_some() {
     return upload_request(&mut service, &worker, &stream, &message, &id.unwrap_or(Bytes.new()));
   }
@@ -431,7 +580,7 @@ fn conversion_request(service: &mut Service, stream: &TcpStream, message: &Messa
       Ok(body) => {
         let wall = now_unix().ok_or(DbError.Io("Wall clock unavailable"))?;
         let monotonic = monotonic_ms().ok_or(DbError.Io("Monotonic clock unavailable"))?;
-        return command(&mut service.database, &operation, &body, wall, monotonic, service.upload.work_seconds);
+        return command(&mut service.database, &operation, &body, wall, monotonic, service.upload.work_seconds, &service.delivery);
       }
       Err(status) => {
         return Ok(worker_response(status, Bytes.new()));
@@ -551,6 +700,7 @@ fn serve(listener: &TcpListener, worker: &Option<TcpListener>, service: &mut Ser
     parser_limit = 4096;
   }
   let mut conversion_cursor = Bytes.new();
+  let mut publication_cursor = Bytes.new();
   let mut next_scan = 0;
   while true {
     let monotonic = monotonic_ms().ok_or(DbError.Io("Monotonic clock unavailable"))?;
@@ -558,6 +708,9 @@ fn serve(listener: &TcpListener, worker: &Option<TcpListener>, service: &mut Ser
       let now = now_unix().ok_or(DbError.Io("Wall clock unavailable"))?;
       let _ = recover(&mut service.database, &service.upload, monotonic, now)?;
       conversion_cursor = expire_batch(&mut service.database, &conversion_cursor, now, service.upload.work_seconds)?;
+      if service.delivery.limit > 0 {
+        publication_cursor = reconcile_delivery(&mut service.database, &service.delivery, &publication_cursor, now, false)?;
+      }
       let _ = retry_pending_logouts(&mut service.sessions, &mut service.pending);
       let _ = checkpoint_if_needed(&mut service.database)?;
       let _ = checkpoint_if_needed(&mut service.users.database)?;
@@ -746,7 +899,7 @@ fn run() -> Result<Bool, String>
   ingress_limits.push(ingress);
   let limits = upload_limits(app_bytes, ingress_limits, time_ms, 1, disk_bytes);
   let used = original_usage(&mut database).map_err(|error| "Could not read original usage")?;
-  let upload = uploads(media, effective_body_limit(&limits), time_ms, disk_bytes, used, work_seconds);
+  let mut upload = uploads(media, effective_body_limit(&limits), time_ms, disk_bytes, used, work_seconds);
   let wall = now_unix().ok_or("Wall clock unavailable")?;
   let _ = recover(&mut database, &upload, 9223372036854775807, wall).map_err(|error| "Could not reconcile receives")?;
   let mut conversion_cursor = Bytes.new();
@@ -756,9 +909,31 @@ fn run() -> Result<Bool, String>
     let _ = checkpoint_if_needed(&mut database).map_err(|error| "Could not checkpoint conversion recovery")?;
     reconciling = conversion_cursor.byte_len() != 0;
   }
+  let response_limit = env.get(&"TORO_HLS_RESPONSE_BYTES").unwrap_or("0").parse_int().unwrap_or(-1);
+  let grace = env.get(&"TORO_HLS_GRACE_SECONDS").unwrap_or("60").parse_int().unwrap_or(-1);
+  if response_limit < 0 || response_limit > 67108864 || grace < 1 || grace > 86400 {
+    return Err("Invalid HLS delivery settings");
+  }
+  let delivery = delivery_config(root.clone(), response_limit, grace);
+  if response_limit > 0 {
+    upload.profile = 2;
+    let public = root.join(&"public");
+    let staging = root.join(&"staging");
+    let _ = fs.create_dir_all(&public).map_err(|error| "Could not create public delivery root")?;
+    let _ = fs.create_dir_all(&staging).map_err(|error| "Could not create delivery staging root")?;
+    let _ = fs.open_dir(&public).map_err(|error| "Invalid public delivery root")?;
+    let _ = fs.open_dir(&staging).map_err(|error| "Invalid delivery staging root")?;
+    let mut cursor = Bytes.new();
+    let mut scanning = true;
+    while scanning {
+      cursor = reconcile_delivery(&mut database, &delivery, &cursor, wall, true).map_err(|error| "Could not reconcile delivery")?;
+      let _ = checkpoint_if_needed(&mut database).map_err(|error| "Could not checkpoint delivery recovery")?;
+      scanning = cursor.byte_len() != 0;
+    }
+  }
   let mut auth_config = default_http_config(origin.clone(), List.new());
   auth_config.trusted_proxies = List.new();
-  let mut service = Service { database: database, users: users, sessions: sessions, pending: new_pending_logouts(), gate: gate, auth: new_http_service(auth_config), origin: origin, posters: posters, upload: upload, worker_key: worker_key, operator_key: operator_key };
+  let mut service = Service { database: database, users: users, sessions: sessions, pending: new_pending_logouts(), gate: gate, auth: new_http_service(auth_config), origin: origin, posters: posters, upload: upload, worker_key: worker_key, operator_key: operator_key, delivery: delivery };
   let listener = net.listen(&"127.0.0.1", port, 64).map_err(|error| "Could not listen")?;
   let mut worker = None;
   if service.worker_key.byte_len() != 0 || service.operator_key.byte_len() != 0 {

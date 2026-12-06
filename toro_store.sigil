@@ -343,7 +343,7 @@ fn ensure_schema(database: &Database, tx: &mut Tx) -> Result<Bool, DbError>
   effects fs
 {
   if rel_table_exists(&database, &mut tx, &"videos")? {
-    return ensure_conversion_history(&database, &mut tx);
+    return ensure_distribution(&database, &mut tx);
   }
   let _ = rel_create_table(&database, &mut tx, &"videos", &videos_columns(), &"id")?;
   let _ = rel_create_table(&database, &mut tx, &"inputs", &inputs_columns(), &"id")?;
@@ -351,7 +351,7 @@ fn ensure_schema(database: &Database, tx: &mut Tx) -> Result<Bool, DbError>
   let _ = rel_create_index(&database, &mut tx, &"video_search", &"videos", &"search_key", false)?;
   let _ = rel_create_index(&database, &mut tx, &"video_owner", &"videos", &"owner_key", false)?;
   let _ = rel_create_index(&database, &mut tx, &"video_receive", &"videos", &"receive_deadline", false)?;
-  return ensure_conversion_history(&database, &mut tx);
+  return ensure_distribution(&database, &mut tx);
 }
 
 fn ensure_conversion_history(database: &Database, tx: &mut Tx) -> Result<Bool, DbError>
@@ -535,10 +535,13 @@ pub fn original_usage(database: &mut Database) -> Result<Int, DbError>
       let id = read_bytes(&row, 0)?;
       if id != after {
         let input = decode_input(&row)?;
-        if input.size <= 0 || total > 9223372036854775807 - input.size {
-          return Err(DbError.Corrupt("Invalid original usage"));
+        let owner = get_video(&mut database, &id)?.ok_or(DbError.Corrupt("Missing original owner"))?;
+        if owner.publication != Publication.Deleted {
+          if input.size <= 0 || total > 9223372036854775807 - input.size {
+            return Err(DbError.Corrupt("Invalid original usage"));
+          }
+          total = total + input.size;
         }
-        total = total + input.size;
       }
       i = i + 1;
     }
@@ -782,4 +785,149 @@ pub fn save_work(database: &mut Database, video: &Video, input: &Input, expected
   let mut tx = begin_tx(&mut database)?;
   let answer = replace_work(&database, &mut tx, &video, &input, &expected, &attempt);
   return finish_write(&mut database, &mut tx, answer);
+}
+
+pub struct Distribution {
+  id: Bytes,
+  serial: Int,
+  retained: Int,
+  pending: Int,
+  retired: Bytes,
+  cleanup: Bool,
+}
+
+fn ensure_distribution(database: &Database, tx: &mut Tx) -> Result<Bool, DbError>
+  intent "Create publication state alongside the existing metadata schema"
+  requires none
+  ensures none
+  effects fs
+{
+  let _ = ensure_conversion_history(&database, &mut tx)?;
+  if rel_table_exists(&database, &mut tx, &"distribution")? {
+    return Ok(true);
+  }
+  let mut columns = List.new();
+  columns.push(column("id", tag_bytes()));
+  columns.push(column("serial", tag_int()));
+  columns.push(column("retained", tag_int()));
+  columns.push(column("pending", tag_int()));
+  columns.push(column("retired", tag_bytes()));
+  columns.push(column("cleanup", tag_bool()));
+  return rel_create_table(&database, &mut tx, &"distribution", &columns, &"id");
+}
+
+pub fn distribution(database: &mut Database, id: &Bytes) -> Result<Distribution, DbError>
+  intent "Read the publication intent and retired generations for one video"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut tx = begin_tx(&mut database)?;
+  let answer = rel_get(&database, &mut tx, &"distribution", &Value.BytesVal(id.clone()));
+  let _ = tx_rollback(&mut tx, &mut database);
+  return match answer? {
+    Some(row) => Ok(Distribution { id: id.clone(), serial: read_int(&row, 1)?, retained: read_int(&row, 2)?, pending: read_int(&row, 3)?, retired: read_bytes(&row, 4)?, cleanup: read_bool(&row, 5)? }),
+    None => Ok(Distribution { id: id.clone(), serial: 0, retained: 0, pending: 0, retired: Bytes.new(), cleanup: false }),
+  };
+}
+
+fn write_distribution(database: &Database, tx: &mut Tx, video: &Video, distribution_record: &Distribution) -> Result<Bool, DbError>
+  intent "Commit distribution intent, catalog visibility, and deleted attempt invalidation atomically"
+  requires none
+  ensures none
+  effects fs
+{
+  let key = Value.BytesVal(distribution_record.id.clone());
+  let mut row = List.new();
+  row.push(key.clone());
+  row.push(Value.IntVal(distribution_record.serial));
+  row.push(Value.IntVal(distribution_record.retained));
+  row.push(Value.IntVal(distribution_record.pending));
+  row.push(Value.BytesVal(distribution_record.retired.clone()));
+  row.push(Value.BoolVal(distribution_record.cleanup));
+  let exists = rel_get(&database, &mut tx, &"distribution", &key)?.is_some();
+  let mut written = false;
+  if exists {
+    written = rel_replace(&database, &mut tx, &"distribution", &row)?;
+  } else {
+    written = rel_insert(&database, &mut tx, &"distribution", &row)?;
+  }
+  if !written {
+    return Err(DbError.Corrupt("Could not save distribution"));
+  }
+  if video.publication == Publication.Deleted {
+    match rel_get(&database, &mut tx, &"inputs", &key)? {
+      Some(previous) => {
+        let mut input = decode_input(&previous)?;
+        input.dispatch_pending = false;
+        if input.processing == Processing.Queued || input.processing == Processing.Processing {
+          input.processing = Processing.Failed;
+          input.failure = "deleted";
+        }
+        if !rel_replace(&database, &mut tx, &"inputs", &encode_input(&input))? {
+          return Err(DbError.Corrupt("Could not invalidate deleted work"));
+        }
+      }
+      None => {}
+    }
+  }
+  return rel_replace(&database, &mut tx, &"videos", &encode_video(&video));
+}
+
+pub fn save_distribution(database: &mut Database, video: &Video, distribution_record: &Distribution) -> Result<Bool, DbError>
+  intent "Persist publication state and its video index updates in one transaction"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut tx = begin_tx(&mut database)?;
+  let answer = write_distribution(&database, &mut tx, &video, &distribution_record);
+  return finish_write(&mut database, &mut tx, answer);
+}
+
+pub fn generation_input(database: &mut Database, id: &Bytes, generation: Int) -> Result<Option<Input>, DbError>
+  intent "Resolve a conversion generation from the active input or its archive"
+  requires none
+  ensures none
+  effects fs
+{
+  match get_input(&mut database, &id)? {
+    Some(input) => {
+      if input.generation == generation {
+        return Ok(Some(input));
+      }
+    }
+    None => { return Ok(None); }
+  }
+  let mut key = id.clone();
+  key.push_u64_be(generation);
+  let mut tx = begin_tx(&mut database)?;
+  let answer = rel_get(&database, &mut tx, &"conversion_history", &Value.BytesVal(key));
+  let _ = tx_rollback(&mut tx, &mut database);
+  return match answer? {
+    Some(row) => Ok(Some(decode_input(&row)?)),
+    None => Ok(None),
+  };
+}
+
+pub fn video_batch(database: &mut Database, after: &Bytes) -> Result<List<Video>, DbError>
+  intent "Scan video rows for durable publication reconciliation in bounded batches"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut tx = begin_tx(&mut database)?;
+  let answer = rel_scan(&database, &mut tx, &"videos", &Some(Value.BytesVal(after.clone())), &None, &ScanOrder.Asc, 65);
+  let _ = tx_rollback(&mut tx, &mut database);
+  let rows = answer?;
+  let mut videos = List.new();
+  let mut i = 0;
+  while i < rows.len() && videos.len() < 64 {
+    let video = decode_video(&batch_row(&rows, i)?)?;
+    if video.id != after.clone() {
+      videos.push(video);
+    }
+    i = i + 1;
+  }
+  return Ok(videos);
 }
