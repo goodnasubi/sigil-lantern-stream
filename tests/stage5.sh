@@ -8,6 +8,31 @@ if [ ! -x "$sigil" ]; then
   sigil=${SIGIL:-sigil}
 fi
 
+# 実接続確認は atlas-dns への UDP（ループバック）を使う。UDP 送信が許可されない環境（サンドボックスの EPERM など）では、
+# 全コンポーネントのビルドのあとで verify_atlas_dns が中断するので、先に調べて理由つきで止める（終了コード 3）。
+# 環境側の制限と分かっていて続ける場合は TORO_STAGE5_SKIP_UDP_PREFLIGHT=1 を指定する。
+if [ "${TORO_STAGE5_SKIP_UDP_PREFLIGHT:-0}" != 1 ]; then
+  if ! python3 - <<'PY'
+import socket, sys
+try:
+    r = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    r.bind(("127.0.0.1", 0))
+    r.settimeout(2)
+    w = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    w.sendto(b"ping", ("127.0.0.1", r.getsockname()[1]))
+    if r.recvfrom(16)[0] != b"ping":
+        raise OSError("unexpected payload")
+except OSError as e:
+    print("stage5: ループバックの UDP 送信ができない: %r" % (e,), file=sys.stderr)
+    sys.exit(1)
+PY
+  then
+    echo "stage5: この環境では UDP のループバック送信が許可されていない（atlas-dns の実接続確認を完走できない）。" >&2
+    echo "stage5: UDP 送信が許可された環境で再実行すること（docs/DEPLOY.md の「再実行の前提」）。" >&2
+    exit 3
+  fi
+fi
+
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM

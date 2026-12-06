@@ -41,6 +41,16 @@
 SIGIL=/path/to/sigil ./tests/stage5.sh
 ```
 
+再実行の前提:
+
+- `SIGIL` は実行ファイルのパスを明示する（既定の探索先は開発機固有）。
+- `SIGIL_CONTAINER` は、ピン留めのコミットと一致する `sigil-container` を指す。隣接ディレクトリの `sigil-container` が別のコミットだと `scripts/build-stage2.sh` が期待と実際のコミットを示して止まる。未作成のディレクトリ（例: `SIGIL_CONTAINER=/tmp/stage5-sigil-container-pinned`）を指すと、ピン留めのコミットを自動で取得する。
+- UDP のループバック送信が許可されていること。許可されない環境（サンドボックスの EPERM など）では `tests/stage5.sh` は開始直後に理由を示して終了コード 3 で止まる。これは `atlas-dns` の不具合ではなく環境の制限である。
+
+```sh
+SIGIL=/path/to/sigil SIGIL_CONTAINER=/tmp/stage5-sigil-container-pinned ./tests/stage5.sh
+```
+
 `tests/stage5.sh` は Toro と周辺部品をビルドし、`tests/stage5.py` で以下を検証する。
 
 - `argus-observe` への構造化ログ・メトリクス送出（および収集口停止時の継続動作）
