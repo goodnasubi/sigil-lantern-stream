@@ -21,6 +21,7 @@ use toro_store.generation_input;
 use toro_store.get_input;
 use toro_store.save_distribution;
 use toro_store.video_batch;
+use toro_wire.now_unix;
 
 fn id_text(id: &Bytes) -> String
   intent "Encode the opaque video ID as a path component"
@@ -130,7 +131,7 @@ fn reconcile(database: &mut Database, delivery: &Delivery, initial_video: Video,
   intent "Resume persisted delivery intent, verify the current copy, and reclaim retired copies"
   requires none
   ensures none
-  effects fs
+  effects clock, fs
 {
   let mut video = initial_video;
   let mut distribution_record = initial_record;
@@ -168,12 +169,14 @@ fn reconcile(database: &mut Database, delivery: &Delivery, initial_video: Video,
     if placed {
       let _ = sync_path(&root).map_err(|error| DbError.Io("Could not sync public root"))?;
       let _ = sync_path(&staging_root).map_err(|error| DbError.Io("Could not sync staging root"))?;
+      let published_at = now_unix().ok_or(DbError.Io("Wall clock unavailable"))?;
       if video.published_generation > 0 {
         distribution_record.retired.push_u64_be(video.published_generation);
-        distribution_record.retired.push_u64_be(wall + delivery.grace);
+        distribution_record.retired.push_u64_be(published_at + delivery.grace);
       } else {
-        video.published_at = wall;
+        video.published_at = published_at;
       }
+      video.updated_at = published_at;
       distribution_record.retained = distribution_record.pending;
       video.published_generation = distribution_record.serial;
       video.publication = Publication.Published;
@@ -187,8 +190,8 @@ fn reconcile(database: &mut Database, delivery: &Delivery, initial_video: Video,
       if video.publication == Publication.Publishing {
         video.publication = Publication.Unpublished;
       }
+      video.updated_at = wall;
     }
-    video.updated_at = wall;
     distribution_record.pending = 0;
     let _ = save(&mut database, &video, &distribution_record)?;
   }
@@ -235,7 +238,7 @@ pub fn publication_action(database: &mut Database, delivery: &Delivery, initial_
   intent "Persist owner-requested publish, switch, withdrawal, or delete before mutating files"
   requires none
   ensures none
-  effects fs
+  effects clock, fs
 {
   let mut video = initial_video;
   let mut distribution_record = distribution(&mut database, &video.id)?;
@@ -286,7 +289,7 @@ pub fn reconcile_delivery(database: &mut Database, delivery: &Delivery, after: &
   intent "Reconcile publication intents at startup and continue periodic retirement in bounded batches"
   requires none
   ensures none
-  effects fs
+  effects clock, fs
 {
   let videos = video_batch(&mut database, &after)?;
   let mut cursor = Bytes.new();
