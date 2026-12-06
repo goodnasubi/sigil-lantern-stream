@@ -12,6 +12,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import tarfile
 import time
 
 from herald import Herald, QueueError
@@ -19,6 +20,7 @@ from herald import Herald, QueueError
 LEASE_SECONDS = 90
 ACK_RESERVE = 8
 ARTIFACT_LIMIT = 64 * 1024 * 1024
+HLS_NAME = re.compile(r"(?:master\.m3u8|level[01]\.m3u8|init[01]\.mp4|segment[01]-[0-9]{5}\.m4s)")
 ORIGINAL_NAME = re.compile(rb"[0-9a-f]{32}-[0-9a-f]{32}\.mp4")
 
 
@@ -90,20 +92,22 @@ class Container:
         output = subprocess.check_output([*self.runtime, "list", "--format", "json"], timeout=3)
         return json.loads(output) or []
 
-    def convert(self, original, attempt, until, name):
+    def convert(self, original, attempt, until, name, profile=1):
         # Only the single original is mounted from the host. The writable scratch mount
         # is private to this sandbox and discarded even when conversion fails.
         with tempfile.TemporaryDirectory(dir=attempt) as scratch:
             source = Path(scratch, "input.mp4")
             shutil.copyfile(original, source)
             source.chmod(0o444)
-            return self.convert_snapshot(source, attempt, until, name)
+            return self.convert_snapshot(source, attempt, until, name, profile)
 
-    def convert_snapshot(self, original, attempt, until, name):
+    def convert_snapshot(self, original, attempt, until, name, profile):
         config = json.loads(subprocess.check_output(
             [self.generator], env={"TORO_CONTAINER_INPUT": str(original),
                                    "TORO_CONTAINER_DIGEST": self.digest}, timeout=3,
         ))
+        if profile == 2:
+            config["process"]["args"].append("hls")
         config["root"]["path"] = str(self.rootfs)
         config["mounts"].extend([
             {"destination": "/proc", "type": "proc", "source": "proc",
@@ -111,7 +115,7 @@ class Container:
             {"destination": "/dev", "type": "tmpfs", "source": "tmpfs",
              "options": ["nosuid", "noexec", "size=64k", "mode=0755"]},
             {"destination": "/work", "type": "tmpfs", "source": "tmpfs",
-             "options": ["nosuid", "nodev", "noexec", "size=64m", "nr_inodes=256",
+             "options": ["nosuid", "nodev", "noexec", "size=64m", "nr_inodes=1024",
                          "mode=0700", "uid=65532", "gid=65532"]},
         ])
         # Extend the pinned generator's default-deny profile for glibc access
@@ -127,7 +131,18 @@ class Container:
             finally:
                 self.cleanup(name)
             if length:
-                path.rename(attempt / "video.mp4")
+                if profile == 2:
+                    try:
+                        staged = attempt / "hls.part"
+                        extract_hls(path, staged)
+                        staged.rename(attempt / "hls")
+                    except (tarfile.TarError, ValueError):
+                        # A malformed artifact is a permanent validation failure.
+                        return 0
+                    finally:
+                        path.unlink()
+                else:
+                    path.rename(attempt / "video.mp4")
             return length
 
     def run(self, bundle, name, output, until):
@@ -171,6 +186,24 @@ class Container:
                     process.wait(timeout=2)
 
 
+def extract_hls(path, output):
+    output.mkdir(mode=0o700)
+    seen = set()
+    with tarfile.open(path, mode="r|") as archive:
+        for member in archive:
+            if (not member.isfile() or not HLS_NAME.fullmatch(member.name)
+                    or member.name in seen or len(seen) >= 607 or member.size <= 0):
+                raise ValueError("invalid HLS archive member")
+            seen.add(member.name)
+            with archive.extractfile(member) as source, (output / member.name).open("xb") as target:
+                shutil.copyfileobj(source, target)
+                target.flush()
+                os.fsync(target.fileno())
+    if "master.m3u8" not in seen:
+        raise ValueError("missing master playlist")
+    sync_dir(output)
+
+
 def dispatch(toro, herald, cursor):
     status, payload = toro.call("pending", cursor)
     if status == 202 and len(payload) == 16:
@@ -207,8 +240,15 @@ def run_delivery(toro, herald, container, originals, attempts):
         keep_attempt = False
         try:
             try:
-                length = container.convert(originals / original.decode("ascii"), attempt,
-                                           end - ACK_RESERVE, name)
+                profile, = struct.unpack("!Q", lease.envelope[25:33])
+                if profile == 1:
+                    length = container.convert(originals / original.decode("ascii"), attempt,
+                                               end - ACK_RESERVE, name)
+                elif profile == 2:
+                    length = container.convert(originals / original.decode("ascii"), attempt,
+                                               end - ACK_RESERVE, name, profile)
+                else:
+                    raise Retry("unsupported profile")
                 if length:
                     sync_dir(attempt)
                     sync_dir(attempts)
@@ -226,8 +266,8 @@ def run_delivery(toro, herald, container, originals, attempts):
             # Keep any durable artifact if Toro's response is lost. Redelivery consults
             # the DB before transforming again.
             keep_attempt = bool(length)
-            status, _ = toro.call("finish", claim + struct.pack("!Q", length) + lease.envelope)
-            keep_attempt = bool(length) and status == 200
+            status, result = toro.call("finish", claim + struct.pack("!Q", length) + lease.envelope)
+            keep_attempt = bool(length) and status == 200 and result != b"invalid_hls"
         finally:
             if not keep_attempt:
                 shutil.rmtree(attempt, ignore_errors=True)
@@ -280,7 +320,7 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         recover_containers(container)
         for attempt in attempts.iterdir():
-            if re.fullmatch("[0-9a-f]{32}", attempt.name) and not (attempt / "video.mp4").is_file():
+            if re.fullmatch("[0-9a-f]{32}", attempt.name) and not ((attempt / "video.mp4").is_file() or (attempt / "hls" / "master.m3u8").is_file()):
                 shutil.rmtree(attempt)
         cursor = b""
         while True:

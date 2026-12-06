@@ -1,0 +1,312 @@
+module toro_publish
+  targets server
+  trust none
+
+use contract.Processing;
+use contract.Publication;
+use db.database.Database;
+use db.error.DbError;
+use rune_auth.hex;
+use rune_http.decimal;
+use toro_hls.Delivery;
+use toro_hls.place;
+use toro_hls.remove_tree;
+use toro_hls.source;
+use toro_hls.sync_path;
+use toro_hls.valid_hls;
+use toro_store.Distribution;
+use toro_store.Video;
+use toro_store.distribution;
+use toro_store.generation_input;
+use toro_store.get_input;
+use toro_store.save_distribution;
+use toro_store.video_batch;
+use toro_wire.now_unix;
+
+fn id_text(id: &Bytes) -> String
+  intent "Encode the opaque video ID as a path component"
+  requires none
+  ensures none
+  effects none
+{
+  return hex(&id).to_string_utf8().unwrap_or("");
+}
+
+pub fn master_url(video: &Video) -> String
+  intent "Identify the immutable public copy selected by the DB"
+  requires none
+  ensures none
+  effects none
+{
+  return "/media/".as_bytes().concat(&id_text(&video.id).as_bytes()).concat(&"/".as_bytes()).concat(&decimal(video.published_generation).as_bytes()).concat(&"/master.m3u8".as_bytes()).to_string_utf8().unwrap_or("");
+}
+
+fn save(database: &mut Database, video: &Video, distribution_record: &Distribution) -> Result<Bool, DbError>
+  intent "Require a durable write before acknowledging a publication transition"
+  requires none
+  ensures none
+  effects fs
+{
+  if !save_distribution(&mut database, &video, &distribution_record)? {
+    return Err(DbError.Corrupt("Could not save publication distribution_record"));
+  }
+  return Ok(true);
+}
+
+fn private_reference(database: &mut Database, id: &Bytes, generation: Int) -> Result<String, DbError>
+  intent "Select only a validated HLS conversion; legacy MP4 remains private"
+  requires none
+  ensures none
+  effects fs
+{
+  match generation_input(&mut database, &id, generation)? {
+    Some(input) => {
+      if input.profile == 2 && input.processing == Processing.Ready {
+        return Ok(input.artifact_ref);
+      }
+    }
+    None => {}
+  }
+  return Ok("");
+}
+
+fn read_number(bytes: &Bytes, offset: Int) -> Int
+  intent "Decode a persisted positive delivery number or retirement deadline"
+  requires none
+  ensures none
+  effects none
+{
+  return bytes.read_u32_be(offset).unwrap_or(0) * 4294967296 + bytes.read_u32_be(offset + 4).unwrap_or(0);
+}
+
+fn remove_original(path: &Path) -> Result<Bool, DbError>
+  intent "Remove private originals and interrupted receives idempotently"
+  requires none
+  ensures none
+  effects fs
+{
+  return match fs.remove_file(&path) {
+    Ok(_) => Ok(true),
+    Err(IoError.NotFound(_)) => Ok(true),
+    Err(_) => Err(DbError.Io("Could not remove deleted input")),
+  };
+}
+
+fn cleanup_deleted(database: &mut Database, delivery: &Delivery, video: &Video) -> Result<Bool, DbError>
+  intent "Remove only private input and artifact paths recorded for the deleted video"
+  requires none
+  ensures none
+  effects fs
+{
+  let private_dir = delivery.data.join(&"private");
+  match get_input(&mut database, &video.id)? {
+    Some(current) => {
+      let _ = remove_original(&private_dir.join(&current.original_ref))?;
+      let mut generation = current.generation;
+      while generation > 0 {
+        match generation_input(&mut database, &video.id, generation)? {
+          Some(input) => {
+            if input.artifact_ref != "" {
+              let artifact = source(&delivery, &input.artifact_ref);
+              match artifact.parent() {
+                Some(attempt) => {
+                  let _ = remove_tree(&attempt, true).map_err(|error| DbError.Io("Could not remove deleted conversion"))?;
+                  let _ = sync_path(&delivery.data.join(&"conversion")).map_err(|error| DbError.Io("Could not sync conversion directory"))?;
+                }
+                None => { return Err(DbError.Corrupt("Invalid artifact path")); }
+              }
+            }
+          }
+          None => {}
+        }
+        generation = generation - 1;
+      }
+    }
+    None => {}
+  }
+  return sync_path(&private_dir).map_err(|error| DbError.Io("Could not sync deleted input"));
+}
+
+fn reconcile(database: &mut Database, delivery: &Delivery, initial_video: Video, initial_record: Distribution, wall: Int, startup: Bool) -> Result<Video, DbError>
+  intent "Resume persisted delivery intent, verify the current copy, and reclaim retired copies"
+  requires none
+  ensures none
+  effects clock, fs
+{
+  let mut video = initial_video;
+  let mut distribution_record = initial_record;
+  let root = delivery.data.join(&"public");
+  let id = id_text(&video.id);
+  let parent = root.join(&id);
+  let staging_root = delivery.data.join(&"staging");
+  let staging = staging_root.join(&id);
+  if video.publication == Publication.Deleted {
+    if distribution_record.cleanup {
+      let _ = cleanup_deleted(&mut database, &delivery, &video)?;
+      distribution_record.cleanup = false;
+      let _ = save(&mut database, &video, &distribution_record)?;
+    }
+    return Ok(video);
+  }
+  if video.publication == Publication.Unpublishing {
+    let _ = remove_tree(&parent, true).map_err(|error| DbError.Io("Could not withdraw delivery copies"))?;
+    let _ = sync_path(&root).map_err(|error| DbError.Io("Could not sync public root"))?;
+    video.publication = Publication.Unpublished;
+    video.published_generation = 0;
+    video.published_at = 0;
+    video.updated_at = wall;
+    distribution_record.retired = Bytes.new();
+    let _ = save(&mut database, &video, &distribution_record)?;
+    return Ok(video);
+  }
+  if distribution_record.pending > 0 {
+    let reference = private_reference(&mut database, &video.id, distribution_record.pending)?;
+    let path = parent.join(&decimal(distribution_record.serial));
+    let mut placed = false;
+    if reference != "" && fs.create_dir_all(&parent).is_ok() {
+      placed = place(&source(&delivery, &reference), &staging, &parent, &path, delivery.limit).unwrap_or(false);
+    }
+    if placed {
+      let _ = sync_path(&root).map_err(|error| DbError.Io("Could not sync public root"))?;
+      let _ = sync_path(&staging_root).map_err(|error| DbError.Io("Could not sync staging root"))?;
+      let published_at = now_unix().ok_or(DbError.Io("Wall clock unavailable"))?;
+      if video.published_generation > 0 {
+        distribution_record.retired.push_u64_be(video.published_generation);
+        distribution_record.retired.push_u64_be(published_at + delivery.grace);
+      } else {
+        video.published_at = published_at;
+      }
+      video.updated_at = published_at;
+      distribution_record.retained = distribution_record.pending;
+      video.published_generation = distribution_record.serial;
+      video.publication = Publication.Published;
+    } else {
+      let _ = remove_tree(&path, false).map_err(|error| DbError.Io("Could not roll back delivery copy"))?;
+      let _ = remove_tree(&staging, false).map_err(|error| DbError.Io("Could not roll back staging copy"))?;
+      if fs.open_dir(&parent).is_ok() {
+        let _ = sync_path(&parent).map_err(|error| DbError.Io("Could not sync delivery directory"))?;
+      }
+      let _ = sync_path(&staging_root).map_err(|error| DbError.Io("Could not sync staging root"))?;
+      if video.publication == Publication.Publishing {
+        video.publication = Publication.Unpublished;
+      }
+      video.updated_at = wall;
+    }
+    distribution_record.pending = 0;
+    let _ = save(&mut database, &video, &distribution_record)?;
+  }
+  if video.publication == Publication.Published && distribution_record.retained > 0 {
+    let path = parent.join(&decimal(video.published_generation));
+    if fs.open_dir(&path).is_err() || (startup && !valid_hls(&path, delivery.limit)) {
+      let reference = private_reference(&mut database, &video.id, distribution_record.retained)?;
+      let restored = reference != "" && fs.create_dir_all(&parent).is_ok() && place(&source(&delivery, &reference), &staging, &parent, &path, delivery.limit).unwrap_or(false);
+      if !restored {
+        let _ = remove_tree(&staging, false).map_err(|error| DbError.Io("Could not clear recovery staging"))?;
+        let _ = remove_tree(&parent, true).map_err(|error| DbError.Io("Could not clear unrecoverable publication"))?;
+        let _ = sync_path(&root).map_err(|error| DbError.Io("Could not sync public root"))?;
+        video.publication = Publication.Unpublished;
+        video.published_generation = 0;
+        video.published_at = 0;
+        distribution_record.retired = Bytes.new();
+        let _ = save(&mut database, &video, &distribution_record)?;
+        return Ok(video);
+      }
+      let _ = sync_path(&root).map_err(|error| DbError.Io("Could not sync recovered publication"))?;
+      let _ = sync_path(&staging_root).map_err(|error| DbError.Io("Could not sync recovered staging"))?;
+    }
+  }
+  let mut kept = Bytes.new();
+  let mut offset = 0;
+  while offset < distribution_record.retired.byte_len() {
+    if wall >= read_number(&distribution_record.retired, offset + 8) {
+      let previous = parent.join(&decimal(read_number(&distribution_record.retired, offset)));
+      let _ = remove_tree(&previous, false).map_err(|error| DbError.Io("Could not reclaim retired delivery"))?;
+    } else {
+      kept.extend(&distribution_record.retired.slice(offset, offset + 16).unwrap_or(Bytes.new()));
+    }
+    offset = offset + 16;
+  }
+  if kept != distribution_record.retired {
+    let _ = sync_path(&parent).map_err(|error| DbError.Io("Could not sync retired deliveries"))?;
+    distribution_record.retired = kept;
+    let _ = save(&mut database, &video, &distribution_record)?;
+  }
+  return Ok(video);
+}
+
+pub fn publication_action(database: &mut Database, delivery: &Delivery, initial_video: Video, action: &String, generation: Int, wall: Int) -> Result<Int, DbError>
+  intent "Persist owner-requested publish, switch, withdrawal, or delete before mutating files"
+  requires none
+  ensures none
+  effects clock, fs
+{
+  let mut video = initial_video;
+  let mut distribution_record = distribution(&mut database, &video.id)?;
+  if distribution_record.pending != 0 || video.publication == Publication.Publishing || video.publication == Publication.Unpublishing {
+    return Ok(409);
+  }
+  if action == "publish" {
+    let mut selected = generation;
+    if selected == 0 {
+      selected = distribution_record.retained;
+    }
+    if selected <= 0 || distribution_record.serial == 9223372036854775807 || (video.publication == Publication.Published && selected == distribution_record.retained) {
+      return Ok(409);
+    }
+    let reference = private_reference(&mut database, &video.id, selected)?;
+    if reference == "" {
+      return Ok(409);
+    }
+    distribution_record.serial = distribution_record.serial + 1;
+    distribution_record.pending = selected;
+    if video.publication == Publication.Unpublished {
+      video.publication = Publication.Publishing;
+    }
+  } else if action == "unpublish" {
+    if video.publication != Publication.Published {
+      return Ok(409);
+    }
+    video.publication = Publication.Unpublishing;
+  } else {
+    if video.publication != Publication.Unpublished || video.processing == Processing.Receiving {
+      return Ok(409);
+    }
+    video.publication = Publication.Deleted;
+    video.attempt = Bytes.new();
+    video.receive_deadline = 0;
+    distribution_record.cleanup = true;
+  }
+  video.updated_at = wall;
+  let _ = save(&mut database, &video, &distribution_record)?;
+  let resolved = reconcile(&mut database, &delivery, video, distribution_record.clone(), wall, false)?;
+  if action == "publish" && resolved.published_generation != distribution_record.serial {
+    return Ok(503);
+  }
+  return Ok(204);
+}
+
+pub fn reconcile_delivery(database: &mut Database, delivery: &Delivery, after: &Bytes, wall: Int, startup: Bool) -> Result<Bytes, DbError>
+  intent "Reconcile publication intents at startup and continue periodic retirement in bounded batches"
+  requires none
+  ensures none
+  effects clock, fs
+{
+  let videos = video_batch(&mut database, &after)?;
+  let mut cursor = Bytes.new();
+  let mut i = 0;
+  while i < videos.len() {
+    match videos.get(i) {
+      Some(video) => {
+        cursor = video.id.clone();
+        let distribution_record = distribution(&mut database, &video.id)?;
+        let _ = reconcile(&mut database, &delivery, video.clone(), distribution_record, wall, startup)?;
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  if videos.len() < 64 {
+    return Ok(Bytes.new());
+  }
+  return Ok(cursor);
+}

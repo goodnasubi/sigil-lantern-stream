@@ -241,7 +241,7 @@ def test_attempt_cleanup(base):
     attempts = base / "attempts"
     attempts.mkdir()
     original = b"0" * 32 + b"-" + b"1" * 32 + b".mp4"
-    envelope = bytes(33) + struct.pack("!H", len(original)) + original
+    envelope = struct.pack("!B16sQQH", 1, bytes(16), 1, 1, len(original)) + original
     lease = Lease(1, 0, b"t" * 16, envelope)
     attempt = attempts / lease.token.hex()
 

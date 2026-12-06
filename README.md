@@ -20,7 +20,7 @@ YouTube のような動画配信プラットフォームを提供する、Sigil 
 
 ## 状態
 
-ADR 0080 決定 9 の第1段「契約と状態機械」と第2段「投稿とカタログ」は完了済み。第3段「実ワーカーで変換」は進行中。完了には、対応版の Herald と sigil-container を使った実 OCI ランタイムでの通し試験が必要。
+ADR 0080 決定 9 の第1段「契約と状態機械」と第2段「投稿とカタログ」は完了済み。第3段「実ワーカーで変換」は進行中。完了には、対応版の Herald と sigil-container を使った実 OCI ランタイムでの通し試験が必要。第4段「HLS 公開と再生」は Toro 側の実装を追加。段の完了には HLS MIME と保存禁止ヘッダーに対応した sigix との通し試験が必要。
 
 ## 第1段の契約試験
 
@@ -148,7 +148,7 @@ AAC 音声（省略可）を含む MP4 を受け入れ、最大 600 秒・1920×
 デコード時に判明した入力破損や、変換後のコンテナの実測尺が 600 秒を超えた場合は
 恒久失敗として確定する。
 正常時は MP4 を `TORO_DATA/conversion` の試行専用ディレクトリに永続化する。
-公開ルートはコンテナから参照できない。HLS と配信世代の切替は第4段で扱う。
+公開ルートはコンテナから参照できない。第4段の有効化時は新規変換・再処理に HLS プロファイル 2 を使う。
 応答喪失をまたいで確定済み成果物を保持できるよう、完成したファイルの参照照合と回収までの
 容量は配備側で確保する。
 
@@ -172,3 +172,62 @@ TORO_TEST_ROOTFS=/path/to/worker-rootfs TORO_TEST_IMAGE_DIGEST="$WORKER_IMAGE_DI
 確認する。2 番目は実 OCI ランタイムを使用する。Codex Cloud では、実 runc による
 ワーカーの起動が環境の権限制限で止まったため、OCI のマウントと cgroup 制限を含む
 通し試験は未確認。生成した seccomp 許可リストでのメディア変換は Docker 上で確認した。
+
+## 第4段の HLS 公開と再生
+
+`TORO_HLS_RESPONSE_BYTES` に入口全区間の実効応答上限（1〜67,108,864 バイト）を設定すると、
+新規変換と再処理の出力が HLS になる。sigix の既定値で運用する場合は `1048576` を指定する。
+旧プロファイルで投入済みの変換には既存の契約が適用される。旧 MP4 を公開する場合は、
+運用者が新しい HLS 世代への再処理を指示する。ワーカーの rootfs には更新した `worker/media_app.py` を配置する。
+
+HLS は最大 2 段（360p・720p）で、360p に満たない入力では原本以下の 1 段を生成する。
+映像の出力を 30 fps に揃え、両方の段で約 2 秒ごとにキーフレームを配置する。
+Toro はマスターとメディアの参照、プレイリスト・fMP4 の形式、各ファイルの上限を確認し、
+合格した成果物への参照を非公開領域で確定する。ARTIFACT_LIMIT と OCI scratch の 64 MiB は
+HLS 一式にも適用されるため、長い動画では変換用容量が先に上限に達する場合がある。
+
+明示的な公開操作で `/media/{id}/{配信世代}/master.m3u8` を発行する。変換世代と配信世代は
+別に採番する。旧配信コピーの回収猶予は `TORO_HLS_GRACE_SECONDS`（既定 60 秒、1〜86,400 秒）。
+公開停止で配信コピーをすべて撤去し、非公開の変換成果物を再公開に使う。
+変換履歴の成果物は動画の削除まで保持するため、配備時は再処理分を含む容量を確保する。
+
+| 経路 | 用途 |
+| --- | --- |
+| `GET /`、`GET /watch/{id}` | 匿名カタログと再生ページ |
+| `GET /manage`、`GET /api/videos/{id}` | 投稿者向けの管理画面と世代・処理状態 |
+| `POST /api/videos/{id}/publish?generation=N` | 検証済み変換世代を公開または切替 |
+| `POST /api/videos/{id}/publish` | 保持している変換世代を再公開 |
+| `POST /api/videos/{id}/unpublish` | 公開を停止し配信コピーを撤去 |
+| `DELETE /api/videos/{id}` | 公開停止済みの動画を削除 |
+
+更新操作は Rune の同一オリジン Cookie、`Origin`、`Content-Type: application/json` と投稿者照合が必要。
+管理画面はログイン画面（`/post`）へのリンクを提供する。
+
+sigix の `/media/` 静的ルートに `$TORO_DATA/public` を指定し、`/` を Toro の公開待受へ転送する。
+`public` と `$TORO_DATA/staging` は同じファイルシステムに置く。sigix には公開ディレクトリの読み取りと
+その親へのアクセスだけを付与する。データルート全体、`private`、`conversion`、`staging` を静的経路に含めない。
+再生にはブラウザのネイティブ HLS を優先する。MSE ブラウザ向けに hls.js 1.6.15 の
+`dist/hls.min.js` を別の静的ディレクトリに置き、`/assets/hls.min.js` で同一オリジン配信する。
+npm 配布物のこのファイルの SHA-256 は `413a83e2bb0c77ed0bf0be105d539d17ef45dfd984a0b13ecd3b14a901383938`。
+
+`/media/` の sigix 静的経路には下表の MIME と `Cache-Control: no-store` が必要。
+`430b484` 時点の sigix には、この MIME 表と静的経路への保存禁止ヘッダーの設定がない。
+対応版の受け入れ試験を実施するまで、第4段を完了扱いにしない。
+
+| 拡張子 | Content-Type |
+| --- | --- |
+| `.m3u8` | `application/vnd.apple.mpegurl` |
+| `.mp4` | `video/mp4` |
+| `.m4s` | `video/iso.segment` |
+
+```sh
+# 実 Toro・実 Herald と、FFmpeg を直接呼び出す試験用変換境界
+SIGIL=/path/to/sigil ./tests/stage4.sh
+
+# 対応版 sigix の静的・転送経路と、Chromium（Python Playwright が必要）
+SIGIL=/path/to/sigil TORO_TEST_SIGIX=/path/to/sigix \
+  TORO_TEST_ASSETS=/path/to/assets TORO_TEST_CHROMIUM=/path/to/chromium ./tests/stage4.sh
+```
+
+未対応版の上限・転送・公開前後の 404 を先行確認するには `TORO_TEST_SIGIX_LEGACY=1` を指定する。
+このモードでは MIME と保存禁止ヘッダーの合格判定を省く。

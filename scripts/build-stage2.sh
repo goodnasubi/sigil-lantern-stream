@@ -58,3 +58,8 @@ if [ "${TORO_TEST_FIXTURES:-0}" = 1 ]; then
   "$sigil" check --root "$root" "$root/stage2_fixture.sigil"
   "$sigil" build --root "$root" "$root/stage2_fixture.sigil" main -o "$out/stage2-fixture"
 fi
+
+if [ "${TORO_STAGE4_FIXTURES:-0}" = 1 ]; then
+  cp "$repo/tests/stage4_fixture.sigil" "$root/"
+  "$sigil" build --root "$root" "$root/stage4_fixture.sigil" main -o "$out/stage4-fixture"
+fi

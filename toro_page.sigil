@@ -125,3 +125,134 @@ pub fn post_script() -> HttpResponse
   body.extend(&"});\n".as_bytes());
   return HttpResponse.new(200, body).with_header(&"content-type", &"text/javascript; charset=utf-8".as_bytes()).with_header(&"cache-control", &"no-store".as_bytes());
 }
+
+pub fn watch_page(master: &String) -> HttpResponse
+  intent "Serve an anonymous player for a DB-selected same-origin HLS master"
+  requires none
+  ensures none
+  effects none
+{
+  let html = "<!doctype html><html lang=\"ja\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Toro — 動画再生</title><a href=\"/\">動画一覧</a><main><video controls playsinline width=\"640\" data-master=\"".as_bytes().concat(&master.as_bytes()).concat(&"\"></video><p role=\"status\"></p></main><script src=\"/player.js\" defer></script></html>".as_bytes()).to_string_utf8().unwrap_or("");
+  return browser_response(html, "text/html; charset=utf-8");
+}
+
+pub fn player_script() -> HttpResponse
+  intent "Prefer native HLS and use the same-origin hls.js build on MSE browsers"
+  requires none
+  ensures none
+  effects none
+{
+  let script = "const video = document.querySelector('video');\nconst master = video.dataset.master;\nconst statusLine = document.querySelector('[role=status]');\nconst failed = () => { statusLine.textContent = '動画を再生できません。'; };\nvideo.addEventListener('error', failed);\nif (video.canPlayType('application/vnd.apple.mpegurl')) {\n  video.src = master;\n} else {\n  const script = document.createElement('script');\n  script.src = '/assets/hls.min.js';\n  script.onerror = failed;\n  script.onload = () => {\n    if (!window.Hls?.isSupported()) { failed(); return; }\n    const player = new Hls({ enableWorker: false });\n    player.on(Hls.Events.ERROR, (_, data) => { if (data.fatal) failed(); });\n    player.loadSource(master);\n    player.attachMedia(video);\n  };\n  document.head.append(script);\n}\n";
+  return browser_response(script, "text/javascript; charset=utf-8");
+}
+
+fn browser_response(body: String, mime: String) -> HttpResponse
+  intent "Serve first-party HTML or JavaScript with a restrictive same-origin policy"
+  requires none
+  ensures none
+  effects none
+{
+  return HttpResponse.new(200, body.as_bytes()).with_header(&"content-type", &mime.as_bytes()).with_header(&"cache-control", &"no-store".as_bytes()).with_header(&"content-security-policy", &"default-src 'self'; media-src 'self' blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'".as_bytes());
+}
+
+pub fn browse_page(management: Bool) -> HttpResponse
+  intent "Present a public catalog or a poster's management list"
+  requires none
+  ensures none
+  effects none
+{
+  let mut heading = "動画一覧";
+  let mut form = "<form><label>題名 <input name=\"q\" maxlength=\"256\"></label> <button>検索</button></form>";
+  let mut mode = "catalog";
+  if management {
+    heading = "投稿の管理";
+    form = "<p><a href=\"/post\">ログイン・投稿</a></p>";
+    mode = "videos";
+  }
+  let html = "<!doctype html><html lang=\"ja\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Toro</title><nav><a href=\"/\">動画一覧</a> <a href=\"/manage\">投稿の管理</a></nav><main><h1>".as_bytes().concat(&heading.as_bytes()).concat(&"</h1>".as_bytes()).concat(&form.as_bytes()).concat(&"<ul data-mode=\"".as_bytes()).concat(&mode.as_bytes()).concat(&"\"></ul><button id=\"more\" hidden>次のページ</button><p role=\"status\"></p></main><script src=\"/browse.js\" defer></script></html>".as_bytes()).to_string_utf8().unwrap_or("");
+  return browser_response(html, "text/html; charset=utf-8");
+}
+
+pub fn browse_script() -> HttpResponse
+  intent "Read bounded catalog pages and perform owner actions using the Rune session"
+  requires none
+  ensures none
+  effects none
+{
+  let mut script = Bytes.new();
+  script.extend(&"const list = document.querySelector('ul');\n".as_bytes());
+  script.extend(&"const statusLine = document.querySelector('[role=status]');\n".as_bytes());
+  script.extend(&"const more = document.querySelector('#more');\n".as_bytes());
+  script.extend(&"const management = list.dataset.mode === 'videos';\n".as_bytes());
+  script.extend(&"const query = new URLSearchParams(location.search).get('q');\n".as_bytes());
+  script.extend(&"let next;\n".as_bytes());
+  script.extend(&"function button(row, label, endpoint, method) {\n".as_bytes());
+  script.extend(&"  const control = document.createElement('button');\n".as_bytes());
+  script.extend(&"  control.textContent = label;\n".as_bytes());
+  script.extend(&"  control.onclick = async () => {\n".as_bytes());
+  script.extend(&"    control.disabled = true;\n".as_bytes());
+  script.extend(&"    try {\n".as_bytes());
+  script.extend(&"      const response = await fetch(endpoint, { method, headers: { 'Content-Type': 'application/json' } });\n".as_bytes());
+  script.extend(&"      if (!response.ok) throw new Error(response.status);\n".as_bytes());
+  script.extend(&"      location.reload();\n".as_bytes());
+  script.extend(&"    } catch (error) {\n".as_bytes());
+  script.extend(&"      statusLine.textContent = `操作に失敗しました（HTTP ${error.message}）`;\n".as_bytes());
+  script.extend(&"      control.disabled = false;\n".as_bytes());
+  script.extend(&"    }\n".as_bytes());
+  script.extend(&"  };\n".as_bytes());
+  script.extend(&"  row.append(' ', control);\n".as_bytes());
+  script.extend(&"}\n".as_bytes());
+  script.extend(&"async function render() {\n".as_bytes());
+  script.extend(&"  more.disabled = true;\n".as_bytes());
+  script.extend(&"  try {\n".as_bytes());
+  script.extend(&"    const params = new URLSearchParams();\n".as_bytes());
+  script.extend(&"    if (query && !management) params.set('q', query);\n".as_bytes());
+  script.extend(&"    if (next) params.set('before', next);\n".as_bytes());
+  script.extend(&"    const response = await fetch(`/api/${list.dataset.mode}?${params}`);\n".as_bytes());
+  script.extend(&"    if (!response.ok) throw new Error(response.status);\n".as_bytes());
+  script.extend(&"    const page = await response.json();\n".as_bytes());
+  script.extend(&"    next = page.next;\n".as_bytes());
+  script.extend(&"    more.hidden = !next;\n".as_bytes());
+  script.extend(&"    for (const video of page.videos) {\n".as_bytes());
+  script.extend(&"      const row = document.createElement('li');\n".as_bytes());
+  script.extend(&"      if (!management || video.publication === 'published') {\n".as_bytes());
+  script.extend(&"        const link = document.createElement('a');\n".as_bytes());
+  script.extend(&"        link.href = `/watch/${video.id}`;\n".as_bytes());
+  script.extend(&"        link.textContent = video.title;\n".as_bytes());
+  script.extend(&"        row.append(link);\n".as_bytes());
+  script.extend(&"      } else {\n".as_bytes());
+  script.extend(&"        row.append(video.title);\n".as_bytes());
+  script.extend(&"      }\n".as_bytes());
+  script.extend(&"      if (video.description) row.append(' — ', video.description);\n".as_bytes());
+  script.extend(&"      if (management) {\n".as_bytes());
+  script.extend(&"        const endpoint = `/api/videos/${video.id}`;\n".as_bytes());
+  script.extend(&"        const response = await fetch(endpoint);\n".as_bytes());
+  script.extend(&"        if (!response.ok) continue;\n".as_bytes());
+  script.extend(&"        const detail = await response.json();\n".as_bytes());
+  script.extend(&"        row.append(` — ${detail.processing} / ${detail.publication}`);\n".as_bytes());
+  script.extend(&"        if (detail.failure) row.append(` (${detail.failure})`);\n".as_bytes());
+  script.extend(&"        if (detail.hls_ready && detail.generation !== detail.retained_generation) {\n".as_bytes());
+  script.extend(&"          button(row, detail.publication === 'published' ? '配信世代を切り替える' : '公開する',\n".as_bytes());
+  script.extend(&"            `${endpoint}/publish?generation=${detail.generation}`, 'POST');\n".as_bytes());
+  script.extend(&"        }\n".as_bytes());
+  script.extend(&"        if (detail.publication === 'unpublished') {\n".as_bytes());
+  script.extend(&"          if (detail.retained_generation) button(row, '再公開する', `${endpoint}/publish`, 'POST');\n".as_bytes());
+  script.extend(&"          button(row, '削除する', endpoint, 'DELETE');\n".as_bytes());
+  script.extend(&"        }\n".as_bytes());
+  script.extend(&"        if (detail.publication === 'published') {\n".as_bytes());
+  script.extend(&"          button(row, '公開を停止する', `${endpoint}/unpublish`, 'POST');\n".as_bytes());
+  script.extend(&"        }\n".as_bytes());
+  script.extend(&"      }\n".as_bytes());
+  script.extend(&"      list.append(row);\n".as_bytes());
+  script.extend(&"    }\n".as_bytes());
+  script.extend(&"  } catch (error) {\n".as_bytes());
+  script.extend(&"    statusLine.textContent = `一覧を取得できません（HTTP ${error.message}）`;\n".as_bytes());
+  script.extend(&"  } finally {\n".as_bytes());
+  script.extend(&"    more.disabled = false;\n".as_bytes());
+  script.extend(&"  }\n".as_bytes());
+  script.extend(&"}\n".as_bytes());
+  script.extend(&"more.onclick = render;\n".as_bytes());
+  script.extend(&"render();\n".as_bytes());
+
+  return browser_response(script.to_string_utf8().unwrap_or(""), "text/javascript; charset=utf-8");
+}

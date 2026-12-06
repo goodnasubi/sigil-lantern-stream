@@ -1,0 +1,336 @@
+module toro_hls
+  targets server
+  trust none
+
+
+pub struct Delivery {
+  data: Path,
+  limit: Int,
+  grace: Int,
+}
+
+pub fn delivery_config(data: Path, limit: Int, grace: Int) -> Delivery
+  intent "Bind a private data directory to its delivery policy"
+  requires none
+  ensures none
+  effects none
+{
+  return Delivery { data: data, limit: limit, grace: grace };
+}
+
+fn zeroes(size: Int) -> Bytes
+  intent "Allocate a positioned-read buffer of the required length"
+  requires none
+  ensures none
+  effects none
+{
+  let mut buffer = Bytes.with_capacity(size);
+  let mut i = 0;
+  while i < size {
+    buffer.push(0);
+    i = i + 1;
+  }
+  return buffer;
+}
+
+fn prefix(text: &String, start: &String) -> Bool
+  intent "Match an ASCII HLS directive"
+  requires none
+  ensures none
+  effects none
+{
+  return text.as_bytes().slice(0, start.byte_len()).unwrap_or(Bytes.new()) == start.as_bytes();
+}
+
+fn digits(index: Int) -> String
+  intent "Encode the bounded FFmpeg segment number"
+  requires none
+  ensures none
+  effects none
+{
+  let mut bytes = Bytes.new();
+  let mut divisor = 10000;
+  while divisor > 0 {
+    bytes.push(48 + index / divisor % 10);
+    divisor = divisor / 10;
+  }
+  return bytes.to_string_utf8().unwrap_or("");
+}
+
+fn checked_file(dir: &Dir, name: &String, limit: Int) -> Result<File, IoError>
+  intent "Open one regular HLS file without following links and enforce the response limit"
+  requires none
+  ensures none
+  effects fs
+{
+  let relative = Path.new(&name);
+  let file = dir.open_file(&relative, &fs.open_options().read(true).follow_symlinks(false))?;
+  let size = file.byte_len()?;
+  if size <= 0 || size > limit {
+    return Err(IoError.Other(Path.new(&"HLS")));
+  }
+  return Ok(file);
+}
+
+fn playlist(dir: &Dir, name: &String, limit: Int) -> Result<List<String>, IoError>
+  intent "Load an approved local playlist representation"
+  requires none
+  ensures none
+  effects fs
+{
+  let file = checked_file(&dir, &name, limit)?;
+  let size = file.byte_len()?;
+  if size > 65536 {
+    return Err(IoError.Other(Path.new(&"HLS")));
+  }
+  let mut bytes = zeroes(size);
+  let _ = file.read_exact_at(&mut bytes, 0)?;
+  let text = bytes.to_string_utf8().map_err(|error| IoError.Other(Path.new(&"HLS")))?;
+  let _ = file.close()?;
+  return Ok(text.lines());
+}
+
+fn box_type(dir: &Dir, name: &String, limit: Int, box_name: &String) -> Result<Bool, IoError>
+  intent "Check the expected top-level fMP4 file marker"
+  requires none
+  ensures none
+  effects fs
+{
+  let file = checked_file(&dir, &name, limit)?;
+  let mut bytes = zeroes(4);
+  let _ = file.read_exact_at(&mut bytes, 4)?;
+  let _ = file.close()?;
+  return Ok(bytes == box_name.as_bytes());
+}
+
+fn variant(dir: &Dir, number: &String, limit: Int) -> Result<Int, IoError>
+  intent "Check one VOD playlist and every local fMP4 reference in sequence"
+  requires none
+  ensures none
+  effects fs
+{
+  let init = "init".as_bytes().concat(&number.as_bytes()).concat(&".mp4".as_bytes()).to_string_utf8().unwrap_or("");
+  let map = "#EXT-X-MAP:URI=\"".as_bytes().concat(&init.as_bytes()).concat(&"\"".as_bytes()).to_string_utf8().unwrap_or("");
+  let lines = playlist(&dir, &"level".as_bytes().concat(&number.as_bytes()).concat(&".m3u8".as_bytes()).to_string_utf8().unwrap_or(""), limit)?;
+  if lines.get(0) != Some(&"#EXTM3U") || lines.len() < 9 || lines.get(lines.len() - 1) != Some(&"#EXT-X-ENDLIST") {
+    return Err(IoError.Other(Path.new(&"HLS")));
+  }
+  let mut start = -1;
+  let mut independent = false;
+  let mut vod = false;
+  let mut i = 1;
+  while i < lines.len() - 1 && start < 0 {
+    let entry = lines.get(i).map(|line| line.clone()).unwrap_or("");
+    if entry == map {
+      start = i + 1;
+    } else if entry == "#EXT-X-INDEPENDENT-SEGMENTS" {
+      independent = true;
+    } else if entry == "#EXT-X-PLAYLIST-TYPE:VOD" {
+      vod = true;
+    } else if entry != "#EXT-X-VERSION:7" && entry != "#EXT-X-MEDIA-SEQUENCE:0" && !prefix(&entry, &"#EXT-X-TARGETDURATION:") {
+      return Err(IoError.Other(Path.new(&"HLS")));
+    }
+    i = i + 1;
+  }
+  if start < 0 || !independent || !vod || !box_type(&dir, &init, limit, &"ftyp")? {
+    return Err(IoError.Other(Path.new(&"HLS")));
+  }
+  let mut count = 0;
+  i = start;
+  while i < lines.len() - 1 {
+    let tag = lines.get(i).map(|line| line.clone()).unwrap_or("");
+    let name = "segment".as_bytes().concat(&number.as_bytes()).concat(&"-".as_bytes()).concat(&digits(count).as_bytes()).concat(&".m4s".as_bytes()).to_string_utf8().unwrap_or("");
+    if !prefix(&tag, &"#EXTINF:") || lines.get(i + 1) != Some(&name) || !box_type(&dir, &name, limit, &"styp")? {
+      return Err(IoError.Other(Path.new(&"HLS")));
+    }
+    count = count + 1;
+    i = i + 2;
+  }
+  if count < 1 || count > 301 {
+    return Err(IoError.Other(Path.new(&"HLS")));
+  }
+  return Ok(count);
+}
+
+fn inspect(dir: &Dir, limit: Int) -> Result<Bool, IoError>
+  intent "Validate exactly the HLS graph and file types supported by the delivery route"
+  requires none
+  ensures none
+  effects fs
+{
+  let lines = playlist(&dir, &"master.m3u8", limit)?;
+  if lines.get(0) != Some(&"#EXTM3U") || lines.get(1) != Some(&"#EXT-X-VERSION:7") {
+    return Ok(false);
+  }
+  let mut count = 0;
+  let mut files = 1;
+  let mut segments = 0;
+  let mut i = 2;
+  while i < lines.len() {
+    let entry = lines.get(i).map(|line| line.clone()).unwrap_or("");
+    if entry == "" {
+      i = i + 1;
+    } else {
+      let mut number = "0";
+      if count == 1 { number = "1"; }
+      let name = "level".as_bytes().concat(&number.as_bytes()).concat(&".m3u8".as_bytes()).to_string_utf8().unwrap_or("");
+      if count >= 2 || !prefix(&entry, &"#EXT-X-STREAM-INF:BANDWIDTH=") || lines.get(i + 1) != Some(&name) {
+        return Ok(false);
+      }
+      let size = variant(&dir, &number, limit)?;
+      if count > 0 && size != segments {
+        return Ok(false);
+      }
+      segments = size;
+      files = files + 2 + size;
+      count = count + 1;
+      i = i + 2;
+    }
+  }
+  return Ok(count > 0 && dir.read_entries(609)?.len() == files);
+}
+
+pub fn valid_hls(path: &Path, limit: Int) -> Bool
+  intent "Admit only complete HLS sets satisfying the effective response limit and format mapping"
+  requires none
+  ensures none
+  effects fs
+{
+  return match fs.open_dir(&path) {
+    Ok(dir) => inspect(&dir, limit).unwrap_or(false),
+    Err(_) => false,
+  };
+}
+
+pub fn source(delivery: &Delivery, artifact: &String) -> Path
+  intent "Resolve the private artifact reference below the data root"
+  requires none
+  ensures none
+  effects none
+{
+  return delivery.data.join(&artifact);
+}
+
+fn remove_flat(path: &Path) -> Result<Bool, IoError>
+  intent "Remove an owned tree idempotently without traversing symbolic links"
+  requires none
+  ensures none
+  effects fs
+{
+  let opened = fs.open_dir(&path);
+  if opened.is_err() {
+    return match opened {
+      Err(IoError.NotFound(_)) => Ok(true),
+      Err(error) => Err(error),
+      Ok(_) => Ok(false),
+    };
+  }
+  let dir = opened?;
+  let entries = dir.read_entries(4096)?;
+  let mut i = 0;
+  while i < entries.len() {
+    match entries.get(i) {
+      Some(entry) => {
+        let child = path.join(&entry.name());
+        let _ = fs.remove_file(&child)?;
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  let _ = dir.close()?;
+  let _ = fs.remove_dir(&path)?;
+  return Ok(true);
+}
+
+pub fn remove_tree(path: &Path, nested: Bool) -> Result<Bool, IoError>
+  intent "Remove an owned tree idempotently without traversing symbolic links"
+  requires none
+  ensures none
+  effects fs
+{
+  let opened = fs.open_dir(&path);
+  if opened.is_err() {
+    return match opened {
+      Err(IoError.NotFound(_)) => Ok(true),
+      Err(error) => Err(error),
+      Ok(_) => Ok(false),
+    };
+  }
+  let dir = opened?;
+  let entries = dir.read_entries(4096)?;
+  let mut i = 0;
+  while i < entries.len() {
+    match entries.get(i) {
+      Some(entry) => {
+        let child = path.join(&entry.name());
+        if nested && entry.is_dir() {
+          let _ = remove_flat(&child)?;
+        } else {
+          let _ = fs.remove_file(&child)?;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  let _ = dir.close()?;
+  let _ = fs.remove_dir(&path)?;
+  return Ok(true);
+}
+
+pub fn sync_path(path: &Path) -> Result<Bool, IoError>
+  intent "Sync directory entries before recording the corresponding DB state"
+  requires none
+  ensures none
+  effects fs
+{
+  let dir = fs.open_dir(&path)?;
+  let _ = dir.sync()?;
+  let _ = dir.close()?;
+  return Ok(true);
+}
+
+pub fn place(private_set: &Path, staging: &Path, parent: &Path, final_path: &Path, limit: Int) -> Result<Bool, IoError>
+  intent "Copy and sync an immutable generation before a single directory rename exposes it"
+  requires none
+  ensures none
+  effects fs
+{
+  if valid_hls(&final_path, limit) {
+    let _ = remove_tree(&staging, false)?;
+    let _ = sync_path(&parent)?;
+    return Ok(true);
+  }
+  let _ = remove_tree(&final_path, false)?;
+  let _ = remove_tree(&staging, false)?;
+  if !valid_hls(&private_set, limit) {
+    return Ok(false);
+  }
+  let _ = fs.create_dir(&staging)?;
+  let dir = fs.open_dir(&private_set)?;
+  let entries = dir.read_entries(609)?;
+  let mut i = 0;
+  while i < entries.len() {
+    match entries.get(i) {
+      Some(entry) => {
+        let name = entry.name();
+        let file = checked_file(&dir, &name, limit)?;
+        let mut bytes = zeroes(file.byte_len()?);
+        let _ = file.read_exact_at(&mut bytes, 0)?;
+        let target = fs.open_options().write(true).create_new(true).follow_symlinks(false).open(&staging.join(&name))?;
+        let _ = target.write_all_at(&bytes, 0)?;
+        let _ = target.set_mode(420)?;
+        let _ = target.sync_all()?;
+        let _ = target.close()?;
+        let _ = file.close()?;
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  let _ = dir.close()?;
+  let _ = sync_path(&staging)?;
+  let _ = fs.rename(&staging, &final_path)?;
+  return sync_path(&parent);
+}

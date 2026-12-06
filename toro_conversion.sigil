@@ -7,6 +7,9 @@ use contract.Publication;
 use db.database.Database;
 use db.error.DbError;
 use rune_auth.hex;
+use toro_hls.Delivery;
+use toro_hls.source;
+use toro_hls.valid_hls;
 use toro_store.Input;
 use toro_store.get_input;
 use toro_store.get_video;
@@ -146,7 +149,7 @@ fn pending(database: &mut Database, cursor: &Bytes, wall: Int) -> Result<HttpRes
   return Ok(worker_response(204, Bytes.new()));
 }
 
-pub fn command(database: &mut Database, operation: &String, body: &Bytes, wall: Int, monotonic: Int, work_seconds: Int) -> Result<HttpResponse, DbError>
+pub fn command(database: &mut Database, operation: &String, body: &Bytes, wall: Int, monotonic: Int, work_seconds: Int, delivery_config: &Delivery) -> Result<HttpResponse, DbError>
   intent "Apply private dispatch, lease and result commands against the current generation"
   requires none
   ensures none
@@ -180,6 +183,7 @@ pub fn command(database: &mut Database, operation: &String, body: &Bytes, wall: 
   let mut video = get_video(&mut database, &id)?.ok_or(DbError.Corrupt("Missing conversion video"))?;
   let attempt = video.attempt.clone();
   let mut updated = input.clone();
+  let mut outcome = Bytes.new();
   if video.publication == Publication.Deleted {
     return Ok(worker_response(410, Bytes.new()));
   }
@@ -188,6 +192,7 @@ pub fn command(database: &mut Database, operation: &String, body: &Bytes, wall: 
       return Ok(worker_response(409, Bytes.new()));
     }
     updated.generation = input.generation + 1;
+    if delivery_config.limit > 0 { updated.profile = 2; }
     updated.work_deadline = wall + work_seconds;
     updated.dispatch_pending = true;
     updated.artifact_ref = "";
@@ -246,9 +251,20 @@ pub fn command(database: &mut Database, operation: &String, body: &Bytes, wall: 
         } else {
           let mut reference = "conversion/".as_bytes();
           reference.extend(&hex(&lease.slice(0, 16).unwrap_or(Bytes.new())));
-          reference.extend(&"/video.mp4".as_bytes());
-          updated.artifact_ref = reference.to_string_utf8().unwrap_or("");
-          updated.verified_length = length;
+          if input.profile == 2 {
+            reference.extend(&"/hls".as_bytes());
+          } else {
+            reference.extend(&"/video.mp4".as_bytes());
+          }
+          let path = reference.to_string_utf8().unwrap_or("");
+          if input.profile == 2 && !valid_hls(&source(&delivery_config, &path), delivery_config.limit) {
+            updated.processing = Processing.Failed;
+            updated.failure = "invalid_hls";
+            outcome = "invalid_hls".as_bytes();
+          } else {
+            updated.artifact_ref = path;
+            updated.verified_length = length;
+          }
         }
         video.processing = updated.processing.clone();
         video.attempt = Bytes.new();
@@ -257,7 +273,7 @@ pub fn command(database: &mut Database, operation: &String, body: &Bytes, wall: 
     }
   }
   if save_work(&mut database, &video, &updated, &input, &attempt)? {
-    return Ok(worker_response(200, Bytes.new()));
+    return Ok(worker_response(200, outcome));
   }
   return Ok(worker_response(409, Bytes.new()));
 }

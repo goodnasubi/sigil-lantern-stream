@@ -1,0 +1,47 @@
+module stage4_fixture
+  targets server
+  trust none
+
+use contract.Publication;
+use db.error.DbError;
+use toro_catalog.parse_id;
+use toro_store.distribution;
+use toro_store.get_video;
+use toro_store.open;
+use toro_store.save_distribution;
+
+fn seed() -> Result<Bool, DbError>
+  intent "Construct durable crash checkpoints with Toro stopped"
+  requires none
+  ensures none
+  effects env, fs
+{
+  let data = env.get(&"TORO_DATA").unwrap_or("");
+  let id = parse_id(&env.get(&"CHECKPOINT_VIDEO").unwrap_or("").as_bytes()).ok_or(DbError.Corrupt("Missing fixture ID"))?;
+  let action = env.get(&"CHECKPOINT_ACTION").unwrap_or("");
+  let mut database = open(data.as_bytes().concat(&"/metadata".as_bytes()).to_string_utf8().unwrap_or(""))?;
+  let mut video = get_video(&mut database, &id)?.ok_or(DbError.Corrupt("Missing fixture video"))?;
+  let mut distribution_record = distribution(&mut database, &id)?;
+  if action == "withdraw" {
+    video.publication = Publication.Unpublishing;
+  } else {
+    distribution_record.serial = distribution_record.serial + 1;
+    distribution_record.pending = env.get(&"CHECKPOINT_GENERATION").unwrap_or("").parse_int().unwrap_or(0);
+    if video.publication == Publication.Unpublished {
+      video.publication = Publication.Publishing;
+    }
+  }
+  return save_distribution(&mut database, &video, &distribution_record);
+}
+
+pub fn main() -> Int
+  intent "Create one recovery fixture or fail the test"
+  requires none
+  ensures none
+  effects env, fs, process
+{
+  if !seed().unwrap_or(false) {
+    process.exit(1);
+  }
+  return 0;
+}
