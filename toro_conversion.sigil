@@ -219,7 +219,6 @@ pub fn command(database: &mut Database, operation: &String, body: &Bytes, wall: 
   }
   let input = found.ok_or(DbError.Corrupt("Missing conversion input"))?;
   let mut video = get_video(&mut database, &id)?.ok_or(DbError.Corrupt("Missing conversion video"))?;
-  let started_at = video.updated_at;
   let attempt = video.attempt.clone();
   let mut updated = input.clone();
   let mut outcome = Bytes.new();
@@ -250,6 +249,8 @@ pub fn command(database: &mut Database, operation: &String, body: &Bytes, wall: 
       updated.dispatch_pending = false;
     } else {
       let lease = body.slice(0, 48).unwrap_or(Bytes.new());
+      // Stored attempts append an 8-byte start time to the unchanged wire lease.
+      let current_lease = attempt.slice(0, 48).unwrap_or(Bytes.new());
       let until = u63(&lease, 16);
       let job = u63(&lease, 24);
       let delivery = u63(&lease, 32);
@@ -258,7 +259,7 @@ pub fn command(database: &mut Database, operation: &String, body: &Bytes, wall: 
         return Ok(worker_response(409, Bytes.new()));
       }
       if operation == "begin" {
-        if attempt == lease {
+        if current_lease == lease {
           return Ok(worker_response(200, Bytes.new()));
         }
         // Reopening Herald invalidates persisted leases and increments delivery.
@@ -273,10 +274,12 @@ pub fn command(database: &mut Database, operation: &String, body: &Bytes, wall: 
         updated.processing = Processing.Processing;
         updated.dispatch_pending = false;
         video.processing = Processing.Processing;
-        video.attempt = lease;
+        let mut started_attempt = lease;
+        started_attempt.push_u64_be(wall);
+        video.attempt = started_attempt;
         video.updated_at = wall;
       } else {
-        if input.processing != Processing.Processing || attempt != lease {
+        if input.processing != Processing.Processing || current_lease != lease {
           return Ok(worker_response(410, Bytes.new()));
         }
         let length = u63(&body, 48);
@@ -327,9 +330,11 @@ pub fn command(database: &mut Database, operation: &String, body: &Bytes, wall: 
         conv_outcome = "failed";
         observe_dlq(&observer, video_id.clone(), input.generation, updated.failure.clone());
       }
-      let mut elapsed = wall - started_at;
-      if elapsed < 0 {
-        elapsed = 0;
+      let started_at = u63(&attempt, 48);
+      // Legacy lease-only attempts can finish but have no recorded start time.
+      let mut elapsed = 0;
+      if started_at >= 0 && wall >= started_at {
+        elapsed = wall - started_at;
       }
       observe_conversion(&observer, video_id, input.generation, finish_job, profile, conv_outcome, to_float(elapsed), updated.failure.clone());
     }
