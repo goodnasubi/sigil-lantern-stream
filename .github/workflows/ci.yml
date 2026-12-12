@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# PR の古い実行は新しい push で打ち切る。main への push は止めない。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # 試験の確認に使う Sigil の固定版（README の記載と同じ）。変えるときは README と合わせる。
+  SIGIL_REF: e7745a6bc3222827b4fdf44f1e06e9a86f16df6a
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: goodnasubi/sigil
+          ref: ${{ env.SIGIL_REF }}
+          path: sigil-src
+
+      - name: Rust stable
+        id: rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          echo "rustc=$(rustc --version | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+
+      # ネイティブ出力（cc）の前提
+      - name: C コンパイラ
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc libc6-dev
+
+      # Sigil のビルドキャッシュ。キーは固定版と rustc の版。
+      - uses: actions/cache@d4323d4df104b026a6aa633fdb11d772146be0bf # v4.2.2
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            sigil-src/target
+          key: sigil-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ env.SIGIL_REF }}
+
+      - name: Sigil のビルド
+        run: cargo build --release --locked --bin sigil --manifest-path sigil-src/Cargo.toml
+
+      # 第 1 段の契約試験。fmt --check・check・評価器とネイティブの実行を、期待出力との完全一致で確かめる。
+      - name: 第 1 段の契約試験（fmt・check・評価器・ネイティブ）
+        run: sh ./tests/stage1.sh
+        env:
+          SIGIL: ${{ github.workspace }}/sigil-src/target/release/sigil
+
+      # ピン留め検証の試験（git だけを使う。外部の取得はしない）。
+      - name: fetch_pinned の試験
+        run: sh ./tests/fetch_pinned.sh
