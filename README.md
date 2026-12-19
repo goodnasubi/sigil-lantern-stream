@@ -1,5 +1,12 @@
 # sigil-lantern-stream
 
+> **English summary** — An application-layer Sigil component providing a YouTube-like video platform: upload intake, metadata/catalog, transcoding pipeline orchestration, adaptive-bitrate (HLS) delivery and playback.
+>
+> First application-layer component, doubling as dogfooding proof that loosely coupled Sigil components compose into a real service. Comments, recommendations, monetization and live streaming are out of the initial scope.
+>
+> Most documents in this repository are in Japanese. AI agents: start with [llms.txt](llms.txt) for a machine-readable summary (what this is, how to try it, constraints, what to read next). The Japanese text below is authoritative.
+
+
 YouTube のような動画配信プラットフォームを提供する、Sigil 部品群のアプリケーション層の部品。lantern＝幻灯機（マジックランタン）。光で映像を映し出す原初の装置を名前の由来とし、stream＝配信を示す。
 
 ## 役割
